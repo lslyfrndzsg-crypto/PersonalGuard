@@ -1,3 +1,4 @@
 -keep class com.personalguard.dns.receiver.** { *; }
 -keep class com.personalguard.dns.worker.** { *; }
+-keep class com.personalguard.dns.shizuku.** { *; }
 -keep class com.personalguard.dns.BuildConfig { *; }

@@ -22,14 +22,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Password
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Terminal
@@ -49,6 +52,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,11 +71,16 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.personalguard.dns.BuildConfig
+import com.personalguard.dns.dns.DnsCategory
 import com.personalguard.dns.dns.DnsValidator
 import com.personalguard.dns.dns.PrivateDnsController
+import com.personalguard.dns.security.PinHasher
+import com.personalguard.dns.shizuku.ShizukuStatus
 import com.personalguard.dns.ui.DotTestUiState
 import com.personalguard.dns.ui.MainUiState
 import com.personalguard.dns.ui.theme.GuardColors
@@ -81,20 +91,36 @@ fun SetupScreen(
     state: MainUiState,
     onDraftHostnameChange: (String) -> Unit,
     onDraftIntervalChange: (Int) -> Unit,
+    onDraftPinEnabledChange: (Boolean) -> Unit,
+    onDraftPinChange: (String) -> Unit,
+    onDraftConfirmPinChange: (String) -> Unit,
     onTestDns: () -> Unit,
+    onGrantViaShizuku: () -> Unit,
     onRefreshPermissions: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onRequestExactAlarms: () -> Unit,
-    onConfirmPermanentLock: () -> Unit
+    onConfirmLock: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var copiedCommand by remember { mutableStateOf(false) }
     var showLockDialog by remember { mutableStateOf(false) }
+    var selectedCategory by remember { mutableStateOf<DnsCategory?>(null) }
+    var nextDnsProfileId by remember { mutableStateOf("") }
 
     val normalizedHost = DnsValidator.normalize(state.draftHostname)
     val isHostnameValid = DnsValidator.isValidHostname(normalizedHost)
-    val canLock = state.hasWriteSecureSettings && isHostnameValid
+    val isNextDnsSelected = normalizedHost == "dns.nextdns.io" || normalizedHost.endsWith(".dns.nextdns.io")
+
+    val isPinValid = !state.draftPinEnabled || (
+        PinHasher.isValidPin(state.draftPin) && state.draftPin == state.draftConfirmPin
+    )
+    val canLock = state.hasWriteSecureSettings && isHostnameValid && isPinValid
+
+    val filteredPresets = remember(selectedCategory) {
+        if (selectedCategory == null) DnsValidator.PRESETS
+        else DnsValidator.PRESETS.filter { it.category == selectedCategory }
+    }
 
     Column(
         modifier = Modifier
@@ -162,8 +188,8 @@ fun SetupScreen(
         state.actionBannerMessage?.let { banner ->
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = GuardColors.AlertCrimsonDark,
-                border = BorderStroke(1.dp, GuardColors.AlertCrimson.copy(alpha = 0.6f))
+                color = GuardColors.SurfaceElevated,
+                border = BorderStroke(1.dp, GuardColors.AccentCyan.copy(alpha = 0.5f))
             ) {
                 Text(
                     text = banner,
@@ -176,19 +202,69 @@ fun SetupScreen(
             }
         }
 
-        // STEP 1: ADB Permission
+        // STEP 1: ADB / Shizuku Permission
         SetupCard(
             stepNumber = 1,
-            title = "Grant One-Time ADB Permission",
+            title = "Grant One-Time Permission (Shizuku or ADB)",
             badgeText = if (state.hasWriteSecureSettings) "GRANTED" else "REQUIRED",
             badgeColor = if (state.hasWriteSecureSettings) GuardColors.ShieldEmerald else GuardColors.PauseAmber
         ) {
             Text(
-                text = "Android requires a one-time ADB command from a PC (no root needed) so PersonalGuard can enforce Private DNS. This persists across reboots and app updates.",
+                text = "Grant WRITE_SECURE_SETTINGS once (no root needed) using Shizuku right on your phone, or via PC ADB. This persists across reboots and incremental updates.",
                 style = MaterialTheme.typography.bodySmall,
                 color = GuardColors.TextSecondary
             )
+
+            if (!state.hasWriteSecureSettings) {
+                Spacer(Modifier.height(10.dp))
+                val shizukuLabel = when (state.shizukuStatus) {
+                    ShizukuStatus.READY -> "Grant Instantly via Shizuku"
+                    ShizukuStatus.RUNNING_NEEDS_PERMISSION -> "Authorize & Grant via Shizuku"
+                    ShizukuStatus.INSTALLED_NOT_RUNNING -> "Open Shizuku & Start Service"
+                    ShizukuStatus.NOT_INSTALLED -> "Shizuku Not Installed (Use ADB Below)"
+                }
+                val shizukuActionable = state.shizukuStatus != ShizukuStatus.NOT_INSTALLED
+                Button(
+                    onClick = onGrantViaShizuku,
+                    enabled = shizukuActionable && !state.isGrantingViaShizuku,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = GuardColors.AccentCyan,
+                        contentColor = Color(0xFF041A26),
+                        disabledContainerColor = GuardColors.SurfaceElevated,
+                        disabledContentColor = GuardColors.TextMuted
+                    )
+                ) {
+                    if (state.isGrantingViaShizuku) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF041A26)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Granting via Shizuku…", fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(shizukuLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+
             Spacer(Modifier.height(10.dp))
+            Text(
+                text = "Or run from PC via USB ADB:",
+                style = MaterialTheme.typography.labelMedium,
+                color = GuardColors.TextSecondary
+            )
+            Spacer(Modifier.height(6.dp))
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = Color(0xFF070B12),
@@ -314,52 +390,162 @@ fun SetupScreen(
             )
         }
 
-        // STEP 3: Configure & Permanently Lock
+        // STEP 3: Choose Popular DNS Provider & Configure Lock
         SetupCard(
             stepNumber = 3,
-            title = "Choose & Lock Private DNS",
-            badgeText = "PERMANENT LOCK",
+            title = "Popular DNS Providers & Lock",
+            badgeText = if (state.draftPinEnabled) "PIN LOCK" else "PERMANENT LOCK",
             badgeColor = GuardColors.ShieldEmerald
         ) {
             Text(
-                text = "Quick safety presets:",
+                text = "Filter by category:",
+                style = MaterialTheme.typography.labelMedium,
+                color = GuardColors.TextSecondary
+            )
+            Spacer(Modifier.height(6.dp))
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(end = 4.dp)
+            ) {
+                item {
+                    CategoryChip(
+                        label = "All",
+                        selected = selectedCategory == null,
+                        onClick = { selectedCategory = null }
+                    )
+                }
+                items(DnsCategory.entries) { cat ->
+                    CategoryChip(
+                        label = cat.label,
+                        selected = selectedCategory == cat,
+                        onClick = { selectedCategory = cat }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "Tap any popular provider to auto-fill Private DNS:",
                 style = MaterialTheme.typography.labelMedium,
                 color = GuardColors.TextSecondary
             )
             Spacer(Modifier.height(8.dp))
             LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(end = 4.dp)
             ) {
-                items(DnsValidator.PRESETS) { preset ->
-                    val selected = normalizedHost == preset.hostname
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onDraftHostnameChange(preset.hostname) },
-                        label = { Text(preset.name, fontSize = 12.sp) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = GuardColors.ShieldEmerald.copy(alpha = 0.22f),
-                            selectedLabelColor = GuardColors.ShieldEmerald,
-                            containerColor = GuardColors.SurfaceElevated,
-                            labelColor = GuardColors.TextSecondary
+                items(filteredPresets) { preset ->
+                    val selected = if (preset.hostname == "dns.nextdns.io") {
+                        isNextDnsSelected
+                    } else {
+                        normalizedHost == preset.hostname
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected) GuardColors.ShieldEmerald.copy(alpha = 0.16f) else GuardColors.SurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) GuardColors.ShieldEmerald else GuardColors.BorderSubtle
                         ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = GuardColors.BorderSubtle,
-                            selectedBorderColor = GuardColors.ShieldEmerald
-                        )
-                    )
+                        modifier = Modifier
+                            .width(196.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                if (preset.hostname == "dns.nextdns.io" && nextDnsProfileId.isNotBlank()) {
+                                    onDraftHostnameChange("${nextDnsProfileId.lowercase()}.dns.nextdns.io")
+                                } else {
+                                    onDraftHostnameChange(preset.hostname)
+                                }
+                            }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = preset.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontSize = 13.sp,
+                                    color = if (selected) GuardColors.ShieldEmerald else GuardColors.TextPrimary
+                                )
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = GuardColors.ShieldEmerald,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = preset.hostname,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = GuardColors.AccentCyan,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = preset.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontSize = 11.sp,
+                                color = GuardColors.TextSecondary,
+                                maxLines = 2
+                            )
+                        }
+                    }
                 }
             }
 
-            DnsValidator.PRESETS.firstOrNull { it.hostname == normalizedHost }?.let { preset ->
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = preset.description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = GuardColors.AccentCyan
-                )
+            if (isNextDnsSelected) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = GuardColors.AccentCyan.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, GuardColors.AccentCyan.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "NextDNS Profile ID (Optional)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = GuardColors.AccentCyan
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Enter your 6-character NextDNS ID from my.nextdns.io to auto-fill <id>.dns.nextdns.io.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GuardColors.TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = nextDnsProfileId,
+                            onValueChange = { raw ->
+                                val clean = raw.filter { it.isLetterOrDigit() || it == '-' }.take(24)
+                                nextDnsProfileId = clean
+                                if (clean.isBlank()) {
+                                    onDraftHostnameChange("dns.nextdns.io")
+                                } else {
+                                    onDraftHostnameChange("${clean.lowercase()}.dns.nextdns.io")
+                                }
+                            },
+                            label = { Text("NextDNS Profile ID (e.g. a1b2c3)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GuardColors.AccentCyan,
+                                unfocusedBorderColor = GuardColors.BorderSubtle,
+                                focusedTextColor = GuardColors.TextPrimary,
+                                unfocusedTextColor = GuardColors.TextPrimary
+                            )
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -505,6 +691,119 @@ fun SetupScreen(
                 color = GuardColors.TextMuted
             )
 
+            // Optional Numeric Password Unlock Section
+            Spacer(Modifier.height(16.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = GuardColors.SurfaceElevated.copy(alpha = 0.7f),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.draftPinEnabled) GuardColors.AccentCyan.copy(alpha = 0.5f) else GuardColors.BorderSubtle
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Password,
+                                contentDescription = null,
+                                tint = if (state.draftPinEnabled) GuardColors.AccentCyan else GuardColors.TextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "Numeric Password Unlock (Optional)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = GuardColors.TextPrimary
+                                )
+                                Text(
+                                    text = if (state.draftPinEnabled) {
+                                        "Require this 4–12 digit PIN to disable or edit the shield"
+                                    } else {
+                                        "Off = Permanent Lock (no disable button in the app)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = GuardColors.TextSecondary
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = state.draftPinEnabled,
+                            onCheckedChange = onDraftPinEnabledChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF041A26),
+                                checkedTrackColor = GuardColors.AccentCyan
+                            )
+                        )
+                    }
+
+                    if (state.draftPinEnabled) {
+                        val pinTooShort = state.draftPin.isNotEmpty() && !PinHasher.isValidPin(state.draftPin)
+                        val pinMismatch = state.draftConfirmPin.isNotEmpty() && state.draftPin != state.draftConfirmPin
+
+                        OutlinedTextField(
+                            value = state.draftPin,
+                            onValueChange = onDraftPinChange,
+                            label = { Text("Numeric Password (4–12 digits)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            isError = pinTooShort,
+                            supportingText = {
+                                if (pinTooShort) {
+                                    Text("Enter between 4 and 12 digits")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GuardColors.AccentCyan,
+                                unfocusedBorderColor = GuardColors.BorderSubtle,
+                                focusedTextColor = GuardColors.TextPrimary,
+                                unfocusedTextColor = GuardColors.TextPrimary
+                            )
+                        )
+
+                        OutlinedTextField(
+                            value = state.draftConfirmPin,
+                            onValueChange = onDraftConfirmPinChange,
+                            label = { Text("Confirm Numeric Password") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            isError = pinMismatch,
+                            supportingText = {
+                                if (pinMismatch) {
+                                    Text("Numeric passwords do not match")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GuardColors.AccentCyan,
+                                unfocusedBorderColor = GuardColors.BorderSubtle,
+                                focusedTextColor = GuardColors.TextPrimary,
+                                unfocusedTextColor = GuardColors.TextPrimary
+                            )
+                        )
+                    }
+                }
+            }
+
             Spacer(Modifier.height(18.dp))
             Button(
                 onClick = { showLockDialog = true },
@@ -523,10 +822,10 @@ fun SetupScreen(
                 Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (state.hasWriteSecureSettings) {
-                        "Lock & Activate 24x7 Shield"
-                    } else {
-                        "Grant ADB Permission First"
+                    text = when {
+                        !state.hasWriteSecureSettings -> "Grant ADB Permission First"
+                        state.draftPinEnabled && !isPinValid -> "Enter Matching 4–12 Digit Password"
+                        else -> "Lock & Activate 24x7 Shield"
                     },
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
@@ -536,18 +835,44 @@ fun SetupScreen(
     }
 
     if (showLockDialog) {
-        PermanentLockConfirmDialog(
+        LockConfirmDialog(
             hostname = normalizedHost,
             intervalSeconds = state.draftIntervalSeconds,
+            hasUnlockPin = state.draftPinEnabled,
             dnsVerified = state.dotTestState is DotTestUiState.Passed &&
                 (state.dotTestState as DotTestUiState.Passed).hostname == normalizedHost,
             onDismiss = { showLockDialog = false },
             onConfirm = {
                 showLockDialog = false
-                onConfirmPermanentLock()
+                onConfirmLock()
             }
         )
     }
+}
+
+@Composable
+private fun CategoryChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, fontSize = 11.sp) },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = GuardColors.AccentCyan.copy(alpha = 0.2f),
+            selectedLabelColor = GuardColors.AccentCyan,
+            containerColor = GuardColors.SurfaceElevated,
+            labelColor = GuardColors.TextSecondary
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = selected,
+            borderColor = GuardColors.BorderSubtle,
+            selectedBorderColor = GuardColors.AccentCyan
+        )
+    )
 }
 
 @Composable
@@ -669,9 +994,10 @@ private fun ReadinessRow(
 }
 
 @Composable
-private fun PermanentLockConfirmDialog(
+private fun LockConfirmDialog(
     hostname: String,
     intervalSeconds: Int,
+    hasUnlockPin: Boolean,
     dnsVerified: Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
@@ -692,11 +1018,11 @@ private fun PermanentLockConfirmDialog(
                 modifier = Modifier.size(30.dp)
             )
         },
-        title = { Text("Confirm Permanent Lock") },
+        title = { Text(if (hasUnlockPin) "Confirm PIN-Protected Lock" else "Confirm Permanent Lock") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "You are about to permanently lock PersonalGuard to:",
+                    text = "PersonalGuard will immediately enforce Private DNS:",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Surface(
@@ -716,7 +1042,7 @@ private fun PermanentLockConfirmDialog(
                             color = GuardColors.ShieldEmerald
                         )
                         Text(
-                            text = "Enforcement interval: every ${intervalSeconds}s",
+                            text = "Interval: every ${intervalSeconds}s • ${if (hasUnlockPin) "Numeric PIN unlock enabled" else "Permanent Lock (no unlock PIN)"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = GuardColors.TextSecondary
                         )
@@ -730,7 +1056,11 @@ private fun PermanentLockConfirmDialog(
                     )
                 }
                 Text(
-                    text = "Once locked, you cannot edit the hostname or turn off the shield inside the app. Only temporary pauses (1–10 min) will be available.",
+                    text = if (hasUnlockPin) {
+                        "Once locked, disabling or editing the shield requires your numeric password (with 60s lockout after 5 wrong tries). Temporary 1–10 min pauses remain available."
+                    } else {
+                        "Once locked, you cannot edit the hostname or disable the shield inside the app. Only temporary 1–10 min pauses will be available."
+                    },
                     style = MaterialTheme.typography.bodySmall
                 )
                 OutlinedTextField(
@@ -752,7 +1082,7 @@ private fun PermanentLockConfirmDialog(
                     contentColor = Color(0xFF031A12)
                 )
             ) {
-                Text("Permanently Lock", fontWeight = FontWeight.Bold)
+                Text("Lock & Activate", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {

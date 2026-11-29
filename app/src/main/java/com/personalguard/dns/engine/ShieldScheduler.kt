@@ -71,6 +71,11 @@ class ShieldScheduler(context: Context) : AlarmDriver {
         }
     }
 
+    override fun cancelAllAlarmsAndWatchdog() {
+        runCatching { alarmManager.cancel(buildEnforcerPendingIntent()) }
+        runCatching { WorkManager.getInstance(appContext).cancelUniqueWork(WATCHDOG_WORK_NAME) }
+    }
+
     private fun buildEnforcerPendingIntent(): PendingIntent {
         val intent = Intent(appContext, DnsEnforcerReceiver::class.java).apply {
             action = ACTION_ENFORCE_DNS

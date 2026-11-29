@@ -24,11 +24,21 @@ class GuardPreferences(context: Context) : GuardStorage {
             lastHeartbeatElapsedMs = prefs.getLong(KEY_LAST_HEARTBEAT_ELAPSED_MS, 0L),
             lastHeartbeatWallMs = prefs.getLong(KEY_LAST_HEARTBEAT_WALL_MS, 0L),
             tamperBlockedCount = prefs.getInt(KEY_TAMPER_BLOCKED_COUNT, 0),
-            totalChecksCount = prefs.getLong(KEY_TOTAL_CHECKS_COUNT, 0L)
+            totalChecksCount = prefs.getLong(KEY_TOTAL_CHECKS_COUNT, 0L),
+            unlockPinSaltHex = prefs.getString(KEY_UNLOCK_PIN_SALT, "") ?: "",
+            unlockPinHashHex = prefs.getString(KEY_UNLOCK_PIN_HASH, "") ?: "",
+            failedPinAttempts = prefs.getInt(KEY_FAILED_PIN_ATTEMPTS, 0),
+            pinLockoutUntilElapsedMs = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L)
         )
     }
 
-    override fun lockConfiguration(hostname: String, intervalSeconds: Int, nowWallMs: Long) {
+    override fun lockConfiguration(
+        hostname: String,
+        intervalSeconds: Int,
+        nowWallMs: Long,
+        pinSaltHex: String,
+        pinHashHex: String
+    ) {
         val clampedInterval = intervalSeconds.coerceIn(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
         prefs.edit()
             .putString(KEY_HOSTNAME, hostname.trim().lowercase())
@@ -37,6 +47,37 @@ class GuardPreferences(context: Context) : GuardStorage {
             .putLong(KEY_LOCKED_AT_WALL_MS, nowWallMs)
             .putLong(KEY_PAUSE_END_ELAPSED_MS, 0L)
             .putLong(KEY_PAUSE_END_WALL_MS, 0L)
+            .putString(KEY_UNLOCK_PIN_SALT, pinSaltHex)
+            .putString(KEY_UNLOCK_PIN_HASH, pinHashHex)
+            .putInt(KEY_FAILED_PIN_ATTEMPTS, 0)
+            .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L)
+            .commit()
+    }
+
+    override fun unlockAndDisableShield() {
+        prefs.edit()
+            .putBoolean(KEY_PERMANENTLY_LOCKED, false)
+            .putLong(KEY_PAUSE_END_ELAPSED_MS, 0L)
+            .putLong(KEY_PAUSE_END_WALL_MS, 0L)
+            .putString(KEY_UNLOCK_PIN_SALT, "")
+            .putString(KEY_UNLOCK_PIN_HASH, "")
+            .putInt(KEY_FAILED_PIN_ATTEMPTS, 0)
+            .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L)
+            .commit()
+    }
+
+    override fun recordFailedPinAttempt(lockoutUntilElapsedMs: Long) {
+        val next = prefs.getInt(KEY_FAILED_PIN_ATTEMPTS, 0) + 1
+        prefs.edit()
+            .putInt(KEY_FAILED_PIN_ATTEMPTS, next)
+            .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, lockoutUntilElapsedMs)
+            .commit()
+    }
+
+    override fun resetFailedPinAttempts() {
+        prefs.edit()
+            .putInt(KEY_FAILED_PIN_ATTEMPTS, 0)
+            .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L)
             .commit()
     }
 
@@ -132,6 +173,10 @@ class GuardPreferences(context: Context) : GuardStorage {
         private const val KEY_LAST_HEARTBEAT_WALL_MS = "last_heartbeat_wall_ms"
         private const val KEY_TAMPER_BLOCKED_COUNT = "tamper_blocked_count"
         private const val KEY_TOTAL_CHECKS_COUNT = "total_checks_count"
+        private const val KEY_UNLOCK_PIN_SALT = "unlock_pin_salt_hex"
+        private const val KEY_UNLOCK_PIN_HASH = "unlock_pin_hash_hex"
+        private const val KEY_FAILED_PIN_ATTEMPTS = "failed_pin_attempts"
+        private const val KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS = "pin_lockout_until_elapsed_ms"
         private const val KEY_ACTIVITY_LOG = "activity_log_json"
     }
 }

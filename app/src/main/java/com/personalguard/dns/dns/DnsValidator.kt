@@ -1,8 +1,16 @@
 package com.personalguard.dns.dns
 
+enum class DnsCategory(val label: String) {
+    FAMILY("Family & Adult Block"),
+    SECURITY("Malware & Security"),
+    ADBLOCK("Ad-Block & Privacy"),
+    GENERAL("Fast & General")
+}
+
 data class DnsPreset(
     val name: String,
     val hostname: String,
+    val category: DnsCategory,
     val description: String
 )
 
@@ -14,27 +22,86 @@ object DnsValidator {
         DnsPreset(
             name = "AdGuard Family",
             hostname = "family.adguard-dns.com",
-            description = "Blocks adult sites, ads, trackers & malware"
+            category = DnsCategory.FAMILY,
+            description = "Blocks adult sites, ads, trackers & malware + SafeSearch"
         ),
         DnsPreset(
             name = "Cloudflare Family",
             hostname = "family.cloudflare-dns.com",
+            category = DnsCategory.FAMILY,
             description = "Blocks malware & adult content (1.1.1.3)"
         ),
         DnsPreset(
             name = "CleanBrowsing Family",
             hostname = "family-filter-dns.cleanbrowsing.org",
+            category = DnsCategory.FAMILY,
             description = "Strict adult filter, SafeSearch & phishing block"
+        ),
+        DnsPreset(
+            name = "CleanBrowsing Adult",
+            hostname = "adult-filter-dns.cleanbrowsing.org",
+            category = DnsCategory.FAMILY,
+            description = "Blocks adult & malicious sites without forcing SafeSearch"
+        ),
+        DnsPreset(
+            name = "Control D Family",
+            hostname = "family.freedns.controld.com",
+            category = DnsCategory.FAMILY,
+            description = "Blocks malware, ads, trackers & adult content"
+        ),
+        DnsPreset(
+            name = "Mullvad All-Block",
+            hostname = "all.dns.mullvad.net",
+            category = DnsCategory.FAMILY,
+            description = "Blocks ads, trackers, malware, adult & gambling"
+        ),
+        DnsPreset(
+            name = "DNS0.eu Kids",
+            hostname = "kids.dns0.eu",
+            category = DnsCategory.FAMILY,
+            description = "European privacy DNS blocking adult sites & malware"
         ),
         DnsPreset(
             name = "Quad9 Security",
             hostname = "dns.quad9.net",
-            description = "Blocks malicious & phishing domains"
+            category = DnsCategory.SECURITY,
+            description = "Blocks malicious, ransomware & phishing domains"
+        ),
+        DnsPreset(
+            name = "Cloudflare Malware",
+            hostname = "security.cloudflare-dns.com",
+            category = DnsCategory.SECURITY,
+            description = "Blocks malware & phishing domains (1.1.1.2)"
+        ),
+        DnsPreset(
+            name = "NextDNS",
+            hostname = "dns.nextdns.io",
+            category = DnsCategory.ADBLOCK,
+            description = "Custom blocklists, parental controls & analytics (enter Profile ID for <id>.dns.nextdns.io)"
         ),
         DnsPreset(
             name = "AdGuard Standard",
             hostname = "dns.adguard-dns.com",
-            description = "Blocks ads, trackers & malware"
+            category = DnsCategory.ADBLOCK,
+            description = "Blocks ads, trackers & phishing domains"
+        ),
+        DnsPreset(
+            name = "Control D Ads & Malware",
+            hostname = "p2.freedns.controld.com",
+            category = DnsCategory.ADBLOCK,
+            description = "Blocks malware, ads & trackers"
+        ),
+        DnsPreset(
+            name = "Cloudflare 1.1.1.1",
+            hostname = "one.one.one.one",
+            category = DnsCategory.GENERAL,
+            description = "Fast privacy-focused encrypted DNS (no filtering)"
+        ),
+        DnsPreset(
+            name = "Google Public DNS",
+            hostname = "dns.google",
+            category = DnsCategory.GENERAL,
+            description = "Fast global encrypted DNS (no filtering)"
         )
     )
 

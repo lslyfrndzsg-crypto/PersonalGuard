@@ -145,6 +145,55 @@ class ShieldEngineTest {
         assertEquals(ShieldHealthStatus.DOWN_HEARTBEAT_STALE, health.status)
         assertTrue(health.isDown)
     }
+
+    @Test
+    fun disablesShieldWithValidNumericPinAndCancelsAlarms() {
+        val lockRes = engine.activateAndLock("family.adguard-dns.com", 30, numericUnlockPin = "258099")
+        assertTrue(lockRes.isSuccess)
+        assertTrue(storage.getSnapshot().hasUnlockPin)
+
+        // Wrong PIN decrements remaining attempts
+        val wrong = engine.disableShieldWithPin("111111")
+        assertTrue(wrong is PinUnlockResult.InvalidPin)
+        assertEquals(4, (wrong as PinUnlockResult.InvalidPin).attemptsRemaining)
+        assertTrue(storage.getSnapshot().isPermanentlyLocked)
+
+        // Correct PIN unlocks shield, cancels alarms/watchdog, and turns DNS off
+        val ok = engine.disableShieldWithPin("258099")
+        assertEquals(PinUnlockResult.Success, ok)
+        assertFalse(storage.getSnapshot().isPermanentlyLocked)
+        assertTrue(alarm.cancelledAll)
+        assertEquals(PrivateDnsState.MODE_OFF, dns.current.mode)
+        assertTrue(storage.getLogs().any { it.type == LogEventType.UNLOCKED_WITH_PIN })
+    }
+
+    @Test
+    fun enforcesTemporaryLockoutAfterFiveWrongPinAttempts() {
+        engine.activateAndLock("dns.quad9.net", 20, numericUnlockPin = "7391")
+
+        repeat(4) {
+            val res = engine.disableShieldWithPin("0000")
+            assertTrue(res is PinUnlockResult.InvalidPin)
+        }
+        val fifth = engine.disableShieldWithPin("0000")
+        assertTrue(fifth is PinUnlockResult.LockedOut)
+        assertEquals(60L, (fifth as PinUnlockResult.LockedOut).remainingSeconds)
+
+        // Even correct PIN is rejected during lockout window
+        val duringLockout = engine.disableShieldWithPin("7391")
+        assertTrue(duringLockout is PinUnlockResult.LockedOut)
+
+        // After 61s lockout expires, correct PIN succeeds
+        clock.advance(61_000L)
+        assertEquals(PinUnlockResult.Success, engine.disableShieldWithPin("7391"))
+    }
+
+    @Test
+    fun rejectsPinUnlockWhenPermanentLockHasNoPin() {
+        engine.activateAndLock("family.adguard-dns.com", 30)
+        assertFalse(storage.getSnapshot().hasUnlockPin)
+        assertEquals(PinUnlockResult.NotConfigured, engine.disableShieldWithPin("1234"))
+    }
 }
 
 private class FakeShieldClock(var elapsedMs: Long, var wallMs: Long) : ShieldClock {
@@ -173,14 +222,50 @@ private class FakeGuardStorage : GuardStorage {
 
     override fun getSnapshot(): GuardConfigSnapshot = snapshot
 
-    override fun lockConfiguration(hostname: String, intervalSeconds: Int, nowWallMs: Long) {
+    override fun lockConfiguration(
+        hostname: String,
+        intervalSeconds: Int,
+        nowWallMs: Long,
+        pinSaltHex: String,
+        pinHashHex: String
+    ) {
         snapshot = snapshot.copy(
             lockedHostname = hostname,
             intervalSeconds = intervalSeconds,
             isPermanentlyLocked = true,
             lockedAtWallMs = nowWallMs,
             pauseEndElapsedMs = 0L,
-            pauseEndWallMs = 0L
+            pauseEndWallMs = 0L,
+            unlockPinSaltHex = pinSaltHex,
+            unlockPinHashHex = pinHashHex,
+            failedPinAttempts = 0,
+            pinLockoutUntilElapsedMs = 0L
+        )
+    }
+
+    override fun unlockAndDisableShield() {
+        snapshot = snapshot.copy(
+            isPermanentlyLocked = false,
+            pauseEndElapsedMs = 0L,
+            pauseEndWallMs = 0L,
+            unlockPinSaltHex = "",
+            unlockPinHashHex = "",
+            failedPinAttempts = 0,
+            pinLockoutUntilElapsedMs = 0L
+        )
+    }
+
+    override fun recordFailedPinAttempt(lockoutUntilElapsedMs: Long) {
+        snapshot = snapshot.copy(
+            failedPinAttempts = snapshot.failedPinAttempts + 1,
+            pinLockoutUntilElapsedMs = lockoutUntilElapsedMs
+        )
+    }
+
+    override fun resetFailedPinAttempts() {
+        snapshot = snapshot.copy(
+            failedPinAttempts = 0,
+            pinLockoutUntilElapsedMs = 0L
         )
     }
 
@@ -237,6 +322,7 @@ private class FakeAlarmDriver : AlarmDriver {
     var allowExact: Boolean = true
     var lastScheduledElapsedMs: Long = 0L
     var watchdogScheduled: Boolean = false
+    var cancelledAll: Boolean = false
 
     override fun canScheduleExactAlarms(): Boolean = allowExact
 
@@ -247,6 +333,10 @@ private class FakeAlarmDriver : AlarmDriver {
 
     override fun ensureWatchdogScheduled() {
         watchdogScheduled = true
+    }
+
+    override fun cancelAllAlarmsAndWatchdog() {
+        cancelledAll = true
     }
 }
 

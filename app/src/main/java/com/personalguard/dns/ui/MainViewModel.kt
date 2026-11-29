@@ -16,12 +16,16 @@ import com.personalguard.dns.dns.DnsValidator
 import com.personalguard.dns.dns.DotTestResult
 import com.personalguard.dns.dns.PrivateDnsController
 import com.personalguard.dns.dns.PrivateDnsState
+import com.personalguard.dns.engine.PinUnlockResult
 import com.personalguard.dns.engine.ShieldHealthReport
 import com.personalguard.dns.engine.ShieldHealthStatus
 import com.personalguard.dns.engine.ShieldRuntime
 import com.personalguard.dns.engine.ShieldScheduler
 import com.personalguard.dns.engine.TickSource
 import com.personalguard.dns.notification.NotificationHelper
+import com.personalguard.dns.security.PinHasher
+import com.personalguard.dns.shizuku.ShizukuHelper
+import com.personalguard.dns.shizuku.ShizukuStatus
 import com.personalguard.dns.update.ReleaseInfo
 import com.personalguard.dns.update.UpdateCheckResult
 import com.personalguard.dns.update.UpdateManager
@@ -54,11 +58,14 @@ sealed class UpdateUiState {
 
 data class MainUiState(
     val isPermanentlyLocked: Boolean = false,
+    val hasUnlockPin: Boolean = false,
     val lockedHostname: String = "",
     val intervalSeconds: Int = GuardPreferences.DEFAULT_INTERVAL_SECONDS,
     val health: ShieldHealthReport = ShieldHealthReport(ShieldHealthStatus.NOT_CONFIGURED, ""),
     val currentSystemDns: PrivateDnsState = PrivateDnsState("", ""),
     val hasWriteSecureSettings: Boolean = false,
+    val shizukuStatus: ShizukuStatus = ShizukuStatus.NOT_INSTALLED,
+    val isGrantingViaShizuku: Boolean = false,
     val canScheduleExactAlarms: Boolean = true,
     val isIgnoringBatteryOptimizations: Boolean = false,
     val canPostNotifications: Boolean = false,
@@ -69,6 +76,9 @@ data class MainUiState(
     // Setup form fields
     val draftHostname: String = DnsValidator.PRESETS.first().hostname,
     val draftIntervalSeconds: Int = GuardPreferences.DEFAULT_INTERVAL_SECONDS,
+    val draftPinEnabled: Boolean = false,
+    val draftPin: String = "",
+    val draftConfirmPin: String = "",
     val dotTestState: DotTestUiState = DotTestUiState.Idle,
     val actionBannerMessage: String? = null,
     // Update state
@@ -95,6 +105,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        val initial = prefs.getSnapshot()
+        if (initial.lockedHostname.isNotBlank()) {
+            _uiState.update {
+                it.copy(
+                    draftHostname = initial.lockedHostname,
+                    draftIntervalSeconds = initial.intervalSeconds
+                )
+            }
+        }
         registerDnsObserver()
         refreshState()
         startUiTicker()
@@ -143,11 +162,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { current ->
             current.copy(
                 isPermanentlyLocked = snapshot.isPermanentlyLocked,
+                hasUnlockPin = snapshot.hasUnlockPin,
                 lockedHostname = snapshot.lockedHostname,
                 intervalSeconds = snapshot.intervalSeconds,
                 health = health,
                 currentSystemDns = systemDns,
                 hasWriteSecureSettings = dnsController.hasWriteSecureSettings(),
+                shizukuStatus = ShizukuHelper.getStatus(appContext),
                 canScheduleExactAlarms = scheduler.canScheduleExactAlarms(),
                 isIgnoringBatteryOptimizations = ignoringBattery,
                 canPostNotifications = notificationHelper.canPostNotifications(),
@@ -180,6 +201,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setDraftPinEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                draftPinEnabled = enabled,
+                draftPin = if (enabled) it.draftPin else "",
+                draftConfirmPin = if (enabled) it.draftConfirmPin else "",
+                actionBannerMessage = null
+            )
+        }
+    }
+
+    fun updateDraftPin(value: String) {
+        val digitsOnly = value.filter { it.isDigit() }.take(PinHasher.MAX_PIN_LENGTH)
+        _uiState.update { it.copy(draftPin = digitsOnly, actionBannerMessage = null) }
+    }
+
+    fun updateDraftConfirmPin(value: String) {
+        val digitsOnly = value.filter { it.isDigit() }.take(PinHasher.MAX_PIN_LENGTH)
+        _uiState.update { it.copy(draftConfirmPin = digitsOnly, actionBannerMessage = null) }
+    }
+
     fun testDraftDns() {
         val host = DnsValidator.normalize(_uiState.value.draftHostname)
         if (!DnsValidator.isValidHostname(host)) {
@@ -205,12 +247,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun permanentlyLockShield() {
+    fun lockShield() {
         val state = _uiState.value
-        val result = engine.activateAndLock(state.draftHostname, state.draftIntervalSeconds)
+        val pinToUse = if (state.draftPinEnabled) state.draftPin else null
+        val result = engine.activateAndLock(
+            hostname = state.draftHostname,
+            intervalSeconds = state.draftIntervalSeconds,
+            numericUnlockPin = pinToUse
+        )
         result.fold(
             onSuccess = {
-                _uiState.update { it.copy(actionBannerMessage = "Shield permanently locked and armed.") }
+                _uiState.update {
+                    it.copy(
+                        draftPin = "",
+                        draftConfirmPin = "",
+                        draftPinEnabled = false,
+                        actionBannerMessage = if (pinToUse != null) {
+                            "Shield locked & armed (PIN unlock enabled)."
+                        } else {
+                            "Shield permanently locked and armed."
+                        }
+                    )
+                }
                 refreshState()
             },
             onFailure = { err ->
@@ -218,6 +276,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshState()
             }
         )
+    }
+
+    fun disableShieldWithPin(enteredPin: String): PinUnlockResult {
+        val result = engine.disableShieldWithPin(enteredPin)
+        if (result is PinUnlockResult.Success) {
+            val snap = prefs.getSnapshot()
+            _uiState.update {
+                it.copy(
+                    draftHostname = snap.lockedHostname.ifBlank { DnsValidator.PRESETS.first().hostname },
+                    draftIntervalSeconds = snap.intervalSeconds,
+                    actionBannerMessage = "Shield disabled via numeric password. Private DNS is now Off."
+                )
+            }
+            refreshState()
+        }
+        return result
     }
 
     fun pauseShield(durationMinutes: Int) {
@@ -258,6 +332,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearBanner() {
         _uiState.update { it.copy(actionBannerMessage = null) }
+    }
+
+    fun grantPermissionViaShizuku() {
+        val status = ShizukuHelper.getStatus(appContext)
+        when (status) {
+            ShizukuStatus.NOT_INSTALLED -> {
+                _uiState.update {
+                    it.copy(actionBannerMessage = "Shizuku is not installed. Install Shizuku or use the PC ADB command.")
+                }
+                refreshState()
+            }
+            ShizukuStatus.INSTALLED_NOT_RUNNING -> {
+                _uiState.update {
+                    it.copy(actionBannerMessage = "Shizuku is installed but not running. Open Shizuku and start the service first.")
+                }
+                refreshState()
+            }
+            ShizukuStatus.RUNNING_NEEDS_PERMISSION -> {
+                ShizukuHelper.requestShizukuPermission()
+            }
+            ShizukuStatus.READY -> {
+                executeShizukuGrant()
+            }
+        }
+    }
+
+    fun onShizukuPermissionResult(granted: Boolean) {
+        if (granted) {
+            executeShizukuGrant()
+        } else {
+            _uiState.update {
+                it.copy(actionBannerMessage = "Shizuku permission denied. You can retry or use the ADB command.")
+            }
+            refreshState()
+        }
+    }
+
+    private fun executeShizukuGrant() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGrantingViaShizuku = true, actionBannerMessage = null) }
+            val result = ShizukuHelper.grantWriteSecureSettings(appContext)
+            result.fold(
+                onSuccess = {
+                    val nowGranted = dnsController.hasWriteSecureSettings()
+                    _uiState.update {
+                        it.copy(
+                            isGrantingViaShizuku = false,
+                            actionBannerMessage = if (nowGranted) {
+                                "WRITE_SECURE_SETTINGS granted via Shizuku!"
+                            } else {
+                                "Shizuku ran pm grant, but permission check is still false. Tap Check Status."
+                            }
+                        )
+                    }
+                    refreshState()
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isGrantingViaShizuku = false,
+                            actionBannerMessage = "Shizuku grant failed: ${err.message}"
+                        )
+                    }
+                    refreshState()
+                }
+            )
+        }
     }
 
     private fun checkForUpdatesSilently() {

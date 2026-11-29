@@ -8,6 +8,7 @@ import com.personalguard.dns.data.LogEventType
 import com.personalguard.dns.dns.DnsValidator
 import com.personalguard.dns.dns.EnforcementOutcome
 import com.personalguard.dns.dns.PrivateDnsGateway
+import com.personalguard.dns.security.PinHasher
 
 interface ShieldClock {
     fun elapsedRealtimeMs(): Long
@@ -18,6 +19,7 @@ interface AlarmDriver {
     fun canScheduleExactAlarms(): Boolean
     fun scheduleExactCheckAt(triggerAtElapsedMs: Long): Boolean
     fun ensureWatchdogScheduled()
+    fun cancelAllAlarmsAndWatchdog()
 }
 
 interface ShieldNotifier {
@@ -59,6 +61,13 @@ data class ShieldHealthReport(
             status == ShieldHealthStatus.DOWN_HEARTBEAT_STALE
 }
 
+sealed class PinUnlockResult {
+    data object Success : PinUnlockResult()
+    data object NotConfigured : PinUnlockResult()
+    data class LockedOut(val remainingSeconds: Long) : PinUnlockResult()
+    data class InvalidPin(val attemptsRemaining: Int) : PinUnlockResult()
+}
+
 class ShieldEngine(
     private val storage: GuardStorage,
     private val dnsGateway: PrivateDnsGateway,
@@ -67,7 +76,11 @@ class ShieldEngine(
     private val clock: ShieldClock
 ) {
 
-    fun activateAndLock(hostname: String, intervalSeconds: Int): Result<Unit> {
+    fun activateAndLock(
+        hostname: String,
+        intervalSeconds: Int,
+        numericUnlockPin: String? = null
+    ): Result<Unit> {
         val normalized = DnsValidator.normalize(hostname)
         if (!DnsValidator.isValidHostname(normalized)) {
             return Result.failure(IllegalArgumentException("Invalid Private DNS hostname"))
@@ -75,6 +88,20 @@ class ShieldEngine(
         if (!dnsGateway.hasWriteSecureSettings()) {
             return Result.failure(SecurityException("WRITE_SECURE_SETTINGS permission not granted"))
         }
+
+        val hashedPin = if (!numericUnlockPin.isNullOrBlank()) {
+            if (!PinHasher.isValidPin(numericUnlockPin)) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Numeric password must be ${PinHasher.MIN_PIN_LENGTH}–${PinHasher.MAX_PIN_LENGTH} digits"
+                    )
+                )
+            }
+            PinHasher.createHashedPin(numericUnlockPin)
+        } else {
+            null
+        }
+
         val clampedInterval = intervalSeconds.coerceIn(
             GuardPreferences.MIN_INTERVAL_SECONDS,
             GuardPreferences.MAX_INTERVAL_SECONDS
@@ -86,13 +113,23 @@ class ShieldEngine(
 
         val nowWall = clock.wallClockMs()
         val nowElapsed = clock.elapsedRealtimeMs()
-        storage.lockConfiguration(normalized, clampedInterval, nowWall)
+        storage.lockConfiguration(
+            hostname = normalized,
+            intervalSeconds = clampedInterval,
+            nowWallMs = nowWall,
+            pinSaltHex = hashedPin?.saltHex ?: "",
+            pinHashHex = hashedPin?.hashHex ?: ""
+        )
         storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = true)
         storage.appendLog(
             GuardLogEntry(
                 timestampMs = nowWall,
                 type = LogEventType.LOCKED,
-                message = "Shield permanently locked to $normalized (${clampedInterval}s interval)"
+                message = if (hashedPin != null) {
+                    "Shield locked to $normalized (${clampedInterval}s interval, PIN unlock enabled)"
+                } else {
+                    "Shield permanently locked to $normalized (${clampedInterval}s interval)"
+                }
             )
         )
         notifier.cancelShieldDownAlert()
@@ -104,6 +141,50 @@ class ShieldEngine(
         }
         alarmDriver.ensureWatchdogScheduled()
         return Result.success(Unit)
+    }
+
+    fun disableShieldWithPin(enteredPin: String): PinUnlockResult {
+        val snapshot = storage.getSnapshot()
+        if (!snapshot.isPermanentlyLocked || !snapshot.hasUnlockPin) {
+            return PinUnlockResult.NotConfigured
+        }
+
+        val nowElapsed = clock.elapsedRealtimeMs()
+        if (snapshot.pinLockoutUntilElapsedMs > nowElapsed) {
+            val remainingSec = ((snapshot.pinLockoutUntilElapsedMs - nowElapsed) / 1000L).coerceAtLeast(1L)
+            return PinUnlockResult.LockedOut(remainingSec)
+        }
+
+        val valid = PinHasher.verifyPin(
+            pin = enteredPin,
+            saltHex = snapshot.unlockPinSaltHex,
+            expectedHashHex = snapshot.unlockPinHashHex
+        )
+        if (!valid) {
+            val nextFailed = snapshot.failedPinAttempts + 1
+            if (nextFailed >= MAX_PIN_ATTEMPTS) {
+                val lockoutUntil = nowElapsed + PIN_LOCKOUT_DURATION_MS
+                storage.recordFailedPinAttempt(lockoutUntil)
+                return PinUnlockResult.LockedOut(PIN_LOCKOUT_DURATION_MS / 1000L)
+            }
+            storage.recordFailedPinAttempt(0L)
+            return PinUnlockResult.InvalidPin(MAX_PIN_ATTEMPTS - nextFailed)
+        }
+
+        storage.resetFailedPinAttempts()
+        storage.unlockAndDisableShield()
+        alarmDriver.cancelAllAlarmsAndWatchdog()
+        notifier.cancelShieldDownAlert()
+        notifier.cancelPauseNotification()
+        dnsGateway.disablePrivateDns()
+        storage.appendLog(
+            GuardLogEntry(
+                timestampMs = clock.wallClockMs(),
+                type = LogEventType.UNLOCKED_WITH_PIN,
+                message = "Shield disabled with numeric password"
+            )
+        )
+        return PinUnlockResult.Success
     }
 
     fun startPause(durationMinutes: Int): Result<Long> {
@@ -221,7 +302,6 @@ class ShieldEngine(
         val nowElapsed = clock.elapsedRealtimeMs()
         val nowWall = clock.wallClockMs()
 
-        // 1. Check active pause
         if (isPauseActive(snapshot, nowElapsed)) {
             val remainingMs = snapshot.pauseEndElapsedMs - nowElapsed
             val scheduled = alarmDriver.scheduleExactCheckAt(snapshot.pauseEndElapsedMs)
@@ -238,7 +318,6 @@ class ShieldEngine(
             )
         }
 
-        // 2. If a pause just expired, clear it and log auto-resume
         val pauseJustExpired = snapshot.pauseEndElapsedMs > 0L || snapshot.pauseEndWallMs > 0L
         if (pauseJustExpired) {
             storage.clearPause()
@@ -252,7 +331,6 @@ class ShieldEngine(
             )
         }
 
-        // 3. Verify WRITE_SECURE_SETTINGS permission
         if (!dnsGateway.hasWriteSecureSettings()) {
             storage.appendLog(
                 GuardLogEntry(
@@ -270,7 +348,6 @@ class ShieldEngine(
             )
         }
 
-        // 4. Enforce Private DNS
         val beforeState = dnsGateway.readCurrentState()
         val outcome = dnsGateway.enforceHostname(snapshot.lockedHostname)
         when (outcome) {
@@ -321,7 +398,6 @@ class ShieldEngine(
             }
         }
 
-        // 5. Record heartbeat and schedule next exact check
         storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = true)
         val nextTriggerAt = nowElapsed + snapshot.intervalSeconds * 1000L
         val alarmScheduled = alarmDriver.scheduleExactCheckAt(nextTriggerAt)
@@ -415,7 +491,8 @@ class ShieldEngine(
     }
 
     companion object {
-        // Deep Doze throttles setExactAndAllowWhileIdle to ~9 mins; 12 mins flags a truly dropped chain
         const val STALE_HEARTBEAT_THRESHOLD_MS = 12 * 60_000L
+        const val MAX_PIN_ATTEMPTS = 5
+        const val PIN_LOCKOUT_DURATION_MS = 60_000L
     }
 }

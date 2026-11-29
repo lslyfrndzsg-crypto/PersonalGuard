@@ -3,6 +3,7 @@ package com.personalguard.dns
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,15 +15,27 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import com.personalguard.dns.shizuku.ShizukuHelper
 import com.personalguard.dns.ui.MainViewModel
 import com.personalguard.dns.ui.screens.DashboardScreen
 import com.personalguard.dns.ui.screens.SetupScreen
 import com.personalguard.dns.ui.theme.PersonalGuardTheme
+import rikka.shizuku.Shizuku
 import java.io.File
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == ShizukuHelper.REQUEST_CODE_SHIZUKU) {
+            viewModel.onShizukuPermissionResult(grantResult == PackageManager.PERMISSION_GRANTED)
+        }
+    }
+
+    private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
+        viewModel.refreshState()
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -33,6 +46,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
+        Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
 
         setContent {
             PersonalGuardTheme {
@@ -43,19 +58,25 @@ class MainActivity : ComponentActivity() {
                         state = state,
                         onDraftHostnameChange = viewModel::updateDraftHostname,
                         onDraftIntervalChange = viewModel::updateDraftInterval,
+                        onDraftPinEnabledChange = viewModel::setDraftPinEnabled,
+                        onDraftPinChange = viewModel::updateDraftPin,
+                        onDraftConfirmPinChange = viewModel::updateDraftConfirmPin,
                         onTestDns = viewModel::testDraftDns,
+                        onGrantViaShizuku = ::handleShizukuAction,
                         onRefreshPermissions = viewModel::refreshState,
                         onRequestNotifications = ::requestNotifications,
                         onRequestBatteryUnrestricted = ::requestBatteryUnrestricted,
                         onRequestExactAlarms = ::requestExactAlarmSettings,
-                        onConfirmPermanentLock = viewModel::permanentlyLockShield
+                        onConfirmLock = viewModel::lockShield
                     )
                 } else {
                     DashboardScreen(
                         state = state,
                         onReactivateShield = viewModel::reactivateOrVerifyNow,
+                        onGrantViaShizuku = ::handleShizukuAction,
                         onStartPause = viewModel::pauseShield,
                         onResumeNow = viewModel::resumeShieldNow,
+                        onDisableWithPin = viewModel::disableShieldWithPin,
                         onRequestNotifications = ::requestNotifications,
                         onRequestBatteryUnrestricted = ::requestBatteryUnrestricted,
                         onRequestExactAlarms = ::requestExactAlarmSettings,
@@ -67,6 +88,24 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        super.onDestroy()
+    }
+
+    private fun handleShizukuAction() {
+        val status = ShizukuHelper.getStatus(this)
+        if (status == com.personalguard.dns.shizuku.ShizukuStatus.INSTALLED_NOT_RUNNING) {
+            val launchIntent = packageManager.getLaunchIntentForPackage(ShizukuHelper.SHIZUKU_PACKAGE)
+            if (launchIntent != null) {
+                runCatching { startActivity(launchIntent) }
+                return
+            }
+        }
+        viewModel.grantPermissionViaShizuku()
     }
 
     override fun onResume() {

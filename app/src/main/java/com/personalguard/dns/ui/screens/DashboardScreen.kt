@@ -25,14 +25,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.GppGood
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,6 +54,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -72,6 +78,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,7 +87,10 @@ import com.personalguard.dns.BuildConfig
 import com.personalguard.dns.data.GuardLogEntry
 import com.personalguard.dns.data.LogEventType
 import com.personalguard.dns.dns.PrivateDnsController
+import com.personalguard.dns.engine.PinUnlockResult
 import com.personalguard.dns.engine.ShieldHealthStatus
+import com.personalguard.dns.security.PinHasher
+import com.personalguard.dns.shizuku.ShizukuStatus
 import com.personalguard.dns.ui.MainUiState
 import com.personalguard.dns.ui.UpdateUiState
 import com.personalguard.dns.ui.theme.GuardColors
@@ -95,8 +106,10 @@ import kotlin.math.roundToInt
 fun DashboardScreen(
     state: MainUiState,
     onReactivateShield: () -> Unit,
+    onGrantViaShizuku: () -> Unit,
     onStartPause: (Int) -> Unit,
     onResumeNow: () -> Unit,
+    onDisableWithPin: (String) -> PinUnlockResult,
     onRequestNotifications: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onRequestExactAlarms: () -> Unit,
@@ -107,6 +120,7 @@ fun DashboardScreen(
 ) {
     var showPauseSheet by remember { mutableStateOf(false) }
     var showUpdateSheet by remember { mutableStateOf(false) }
+    var showPinUnlockDialog by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
 
     val isPaused = state.health.status == ShieldHealthStatus.PAUSED
@@ -159,7 +173,7 @@ fun DashboardScreen(
                         color = GuardColors.TextPrimary
                     )
                     Text(
-                        text = "v${BuildConfig.VERSION_NAME} • Permanent Lock Active",
+                        text = "v${BuildConfig.VERSION_NAME} • ${if (state.hasUnlockPin) "PIN-Protected Lock" else "Permanent Lock Active"}",
                         style = MaterialTheme.typography.bodySmall,
                         color = GuardColors.TextSecondary
                     )
@@ -264,6 +278,7 @@ fun DashboardScreen(
             state = state,
             accentColor = accentColor,
             onReactivate = onReactivateShield,
+            onGrantViaShizuku = onGrantViaShizuku,
             onOpenPause = { showPauseSheet = true },
             onResumeNow = onResumeNow,
             onCopyAdb = {
@@ -388,6 +403,30 @@ fun DashboardScreen(
                         onClick = if (!state.canPostNotifications) onRequestNotifications else null
                     )
                 }
+
+                if (state.hasUnlockPin) {
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = { showPinUnlockDialog = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, GuardColors.AlertCrimson.copy(alpha = 0.55f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LockOpen,
+                            contentDescription = null,
+                            tint = GuardColors.AlertCrimson,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Disable Shield with Numeric Password",
+                            color = GuardColors.AlertCrimson,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
             }
         }
 
@@ -455,6 +494,20 @@ fun DashboardScreen(
             onInstall = onInstallApk
         )
     }
+
+    // Numeric Password Unlock Dialog
+    if (showPinUnlockDialog) {
+        PinUnlockDialog(
+            onDismiss = { showPinUnlockDialog = false },
+            onSubmitPin = { enteredPin ->
+                val result = onDisableWithPin(enteredPin)
+                if (result is PinUnlockResult.Success) {
+                    showPinUnlockDialog = false
+                }
+                result
+            }
+        )
+    }
 }
 
 @Composable
@@ -462,6 +515,7 @@ private fun ShieldHeroCard(
     state: MainUiState,
     accentColor: Color,
     onReactivate: () -> Unit,
+    onGrantViaShizuku: () -> Unit,
     onOpenPause: () -> Unit,
     onResumeNow: () -> Unit,
     onCopyAdb: () -> Unit
@@ -592,6 +646,27 @@ private fun ShieldHeroCard(
                         Text("Reactivate Shield Now", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     }
                     if (state.health.status == ShieldHealthStatus.DOWN_PERMISSION_MISSING) {
+                        if (state.shizukuStatus != ShizukuStatus.NOT_INSTALLED) {
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = onGrantViaShizuku,
+                                enabled = !state.isGrantingViaShizuku,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = GuardColors.AccentCyan,
+                                    contentColor = Color(0xFF041A26)
+                                )
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Bolt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Re-grant via Shizuku", fontWeight = FontWeight.Bold)
+                            }
+                        }
                         Spacer(Modifier.height(8.dp))
                         OutlinedButton(
                             onClick = onCopyAdb,
@@ -775,7 +850,7 @@ private fun HealthPill(
 private fun LogRow(entry: GuardLogEntry) {
     val dotColor = when (entry.type) {
         LogEventType.TAMPER_BLOCKED, LogEventType.SHIELD_DOWN -> GuardColors.AlertCrimson
-        LogEventType.PAUSED -> GuardColors.PauseAmber
+        LogEventType.PAUSED, LogEventType.UNLOCKED_WITH_PIN -> GuardColors.PauseAmber
         LogEventType.LOCKED, LogEventType.RESUMED -> GuardColors.ShieldEmerald
         LogEventType.BOOT_RECOVERED, LogEventType.WATCHDOG_HEALED -> GuardColors.AccentCyan
     }
@@ -1099,4 +1174,92 @@ private fun UpdateBottomSheet(
             Spacer(Modifier.height(10.dp))
         }
     }
+}
+
+@Composable
+private fun PinUnlockDialog(
+    onDismiss: () -> Unit,
+    onSubmitPin: (String) -> PinUnlockResult
+) {
+    var pinInput by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = GuardColors.SurfaceCard,
+        titleContentColor = GuardColors.TextPrimary,
+        textContentColor = GuardColors.TextSecondary,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.LockOpen,
+                contentDescription = null,
+                tint = GuardColors.AlertCrimson,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = { Text("Disable Shield") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter your numeric password to disable 24x7 Private DNS protection and unlock settings.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = { raw ->
+                        pinInput = raw.filter { it.isDigit() }.take(PinHasher.MAX_PIN_LENGTH)
+                        errorMessage = null
+                    },
+                    label = { Text("Numeric Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    isError = errorMessage != null,
+                    supportingText = {
+                        errorMessage?.let { Text(it, color = GuardColors.AlertCrimson) }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = GuardColors.AlertCrimson,
+                        unfocusedBorderColor = GuardColors.BorderSubtle,
+                        focusedTextColor = GuardColors.TextPrimary,
+                        unfocusedTextColor = GuardColors.TextPrimary
+                    )
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when (val result = onSubmitPin(pinInput)) {
+                        PinUnlockResult.Success -> Unit
+                        PinUnlockResult.NotConfigured -> {
+                            errorMessage = "Numeric password unlock is not enabled."
+                        }
+                        is PinUnlockResult.InvalidPin -> {
+                            pinInput = ""
+                            errorMessage = "Incorrect password (${result.attemptsRemaining} attempt${if (result.attemptsRemaining == 1) "" else "s"} left)."
+                        }
+                        is PinUnlockResult.LockedOut -> {
+                            pinInput = ""
+                            errorMessage = "Too many attempts. Try again in ${result.remainingSeconds}s."
+                        }
+                    }
+                },
+                enabled = PinHasher.isValidPin(pinInput),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = GuardColors.AlertCrimson,
+                    contentColor = Color.White
+                )
+            ) {
+                Text("Disable Shield", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = GuardColors.TextSecondary)
+            }
+        }
+    )
 }
