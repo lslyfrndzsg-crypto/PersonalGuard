@@ -1,0 +1,421 @@
+package com.personalguard.dns.engine
+
+import com.personalguard.dns.data.GuardConfigSnapshot
+import com.personalguard.dns.data.GuardLogEntry
+import com.personalguard.dns.data.GuardPreferences
+import com.personalguard.dns.data.GuardStorage
+import com.personalguard.dns.data.LogEventType
+import com.personalguard.dns.dns.DnsValidator
+import com.personalguard.dns.dns.EnforcementOutcome
+import com.personalguard.dns.dns.PrivateDnsGateway
+
+interface ShieldClock {
+    fun elapsedRealtimeMs(): Long
+    fun wallClockMs(): Long
+}
+
+interface AlarmDriver {
+    fun canScheduleExactAlarms(): Boolean
+    fun scheduleExactCheckAt(triggerAtElapsedMs: Long): Boolean
+    fun ensureWatchdogScheduled()
+}
+
+interface ShieldNotifier {
+    fun showShieldDownAlert(reason: String)
+    fun cancelShieldDownAlert()
+    fun showTamperBlockedAlert(hostname: String, previousMode: String)
+    fun showPauseNotification(pauseEndWallMs: Long)
+    fun cancelPauseNotification()
+}
+
+enum class TickSource {
+    ALARM,
+    BOOT,
+    PACKAGE_REPLACED,
+    WATCHDOG,
+    MANUAL_REACTIVATE,
+    RESUME_ACTION
+}
+
+enum class ShieldHealthStatus {
+    NOT_CONFIGURED,
+    PROTECTED,
+    PAUSED,
+    DOWN_PERMISSION_MISSING,
+    DOWN_EXACT_ALARM_BLOCKED,
+    DOWN_DNS_MISMATCH,
+    DOWN_HEARTBEAT_STALE
+}
+
+data class ShieldHealthReport(
+    val status: ShieldHealthStatus,
+    val detail: String,
+    val pauseRemainingMs: Long = 0L
+) {
+    val isDown: Boolean
+        get() = status == ShieldHealthStatus.DOWN_PERMISSION_MISSING ||
+            status == ShieldHealthStatus.DOWN_EXACT_ALARM_BLOCKED ||
+            status == ShieldHealthStatus.DOWN_DNS_MISMATCH ||
+            status == ShieldHealthStatus.DOWN_HEARTBEAT_STALE
+}
+
+class ShieldEngine(
+    private val storage: GuardStorage,
+    private val dnsGateway: PrivateDnsGateway,
+    private val alarmDriver: AlarmDriver,
+    private val notifier: ShieldNotifier,
+    private val clock: ShieldClock
+) {
+
+    fun activateAndLock(hostname: String, intervalSeconds: Int): Result<Unit> {
+        val normalized = DnsValidator.normalize(hostname)
+        if (!DnsValidator.isValidHostname(normalized)) {
+            return Result.failure(IllegalArgumentException("Invalid Private DNS hostname"))
+        }
+        if (!dnsGateway.hasWriteSecureSettings()) {
+            return Result.failure(SecurityException("WRITE_SECURE_SETTINGS permission not granted"))
+        }
+        val clampedInterval = intervalSeconds.coerceIn(
+            GuardPreferences.MIN_INTERVAL_SECONDS,
+            GuardPreferences.MAX_INTERVAL_SECONDS
+        )
+        val outcome = dnsGateway.enforceHostname(normalized)
+        if (outcome == EnforcementOutcome.PERMISSION_DENIED || outcome == EnforcementOutcome.WRITE_FAILED) {
+            return Result.failure(IllegalStateException("Failed to apply Private DNS setting ($outcome)"))
+        }
+
+        val nowWall = clock.wallClockMs()
+        val nowElapsed = clock.elapsedRealtimeMs()
+        storage.lockConfiguration(normalized, clampedInterval, nowWall)
+        storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = true)
+        storage.appendLog(
+            GuardLogEntry(
+                timestampMs = nowWall,
+                type = LogEventType.LOCKED,
+                message = "Shield permanently locked to $normalized (${clampedInterval}s interval)"
+            )
+        )
+        notifier.cancelShieldDownAlert()
+        notifier.cancelPauseNotification()
+
+        val scheduled = alarmDriver.scheduleExactCheckAt(nowElapsed + clampedInterval * 1000L)
+        if (!scheduled) {
+            notifier.showShieldDownAlert("Exact alarm scheduling is blocked. Tap to reactivate.")
+        }
+        alarmDriver.ensureWatchdogScheduled()
+        return Result.success(Unit)
+    }
+
+    fun startPause(durationMinutes: Int): Result<Long> {
+        val snapshot = storage.getSnapshot()
+        if (!snapshot.isPermanentlyLocked) {
+            return Result.failure(IllegalStateException("Shield is not locked yet"))
+        }
+        if (!dnsGateway.hasWriteSecureSettings()) {
+            notifier.showShieldDownAlert("WRITE_SECURE_SETTINGS permission is missing.")
+            return Result.failure(SecurityException("WRITE_SECURE_SETTINGS missing"))
+        }
+        val clampedMinutes = durationMinutes.coerceIn(
+            GuardPreferences.MIN_PAUSE_MINUTES,
+            GuardPreferences.MAX_PAUSE_MINUTES
+        )
+        val durationMs = clampedMinutes * 60_000L
+        val nowElapsed = clock.elapsedRealtimeMs()
+        val nowWall = clock.wallClockMs()
+        val endElapsed = nowElapsed + durationMs
+        val endWall = nowWall + durationMs
+
+        storage.setPauseUntil(endElapsedMs = endElapsed, endWallMs = endWall)
+        dnsGateway.disablePrivateDns()
+        storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = false)
+        storage.appendLog(
+            GuardLogEntry(
+                timestampMs = nowWall,
+                type = LogEventType.PAUSED,
+                message = "Shield paused for $clampedMinutes min (Private DNS set to Off)"
+            )
+        )
+        notifier.cancelShieldDownAlert()
+        notifier.showPauseNotification(endWall)
+        alarmDriver.scheduleExactCheckAt(endElapsed)
+        alarmDriver.ensureWatchdogScheduled()
+        return Result.success(endWall)
+    }
+
+    fun resumeImmediately(source: TickSource = TickSource.RESUME_ACTION): ShieldHealthReport {
+        val snapshot = storage.getSnapshot()
+        if (!snapshot.isPermanentlyLocked) {
+            return evaluateHealth()
+        }
+        val wasPaused = isPauseActive(snapshot, clock.elapsedRealtimeMs())
+        storage.clearPause()
+        notifier.cancelPauseNotification()
+        if (wasPaused) {
+            storage.appendLog(
+                GuardLogEntry(
+                    timestampMs = clock.wallClockMs(),
+                    type = LogEventType.RESUMED,
+                    message = "Shield resumed early — restoring ${snapshot.lockedHostname}"
+                )
+            )
+        }
+        return runCheckTick(source = source, ensureWatchdog = true)
+    }
+
+    fun onRebootOrPackageReplaced(
+        isReboot: Boolean,
+        canScheduleWorkManager: Boolean
+    ): ShieldHealthReport {
+        val snapshot = storage.getSnapshot()
+        if (!snapshot.isPermanentlyLocked) {
+            return evaluateHealth()
+        }
+        val nowElapsed = clock.elapsedRealtimeMs()
+        val nowWall = clock.wallClockMs()
+
+        if (isReboot && snapshot.pauseEndWallMs > 0L) {
+            val remainingWallMs = (snapshot.pauseEndWallMs - nowWall)
+                .coerceAtMost(GuardPreferences.MAX_PAUSE_MINUTES * 60_000L)
+            if (remainingWallMs > 1000L) {
+                val newEndElapsed = nowElapsed + remainingWallMs
+                storage.setPauseUntil(newEndElapsed, snapshot.pauseEndWallMs)
+                notifier.showPauseNotification(snapshot.pauseEndWallMs)
+                alarmDriver.scheduleExactCheckAt(newEndElapsed)
+                if (canScheduleWorkManager) {
+                    alarmDriver.ensureWatchdogScheduled()
+                }
+                return evaluateHealth()
+            } else {
+                storage.clearPause()
+                notifier.cancelPauseNotification()
+            }
+        }
+
+        val source = if (isReboot) TickSource.BOOT else TickSource.PACKAGE_REPLACED
+        storage.appendLog(
+            GuardLogEntry(
+                timestampMs = nowWall,
+                type = LogEventType.BOOT_RECOVERED,
+                message = if (isReboot) {
+                    "Device rebooted — re-arming 24x7 DNS shield"
+                } else {
+                    "App updated — re-arming 24x7 DNS shield"
+                }
+            )
+        )
+        return runCheckTick(source = source, ensureWatchdog = canScheduleWorkManager)
+    }
+
+    fun runCheckTick(
+        source: TickSource,
+        ensureWatchdog: Boolean = false
+    ): ShieldHealthReport {
+        val snapshot = storage.getSnapshot()
+        if (!snapshot.isPermanentlyLocked || snapshot.lockedHostname.isBlank()) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.NOT_CONFIGURED,
+                detail = "Shield not configured"
+            )
+        }
+
+        val nowElapsed = clock.elapsedRealtimeMs()
+        val nowWall = clock.wallClockMs()
+
+        // 1. Check active pause
+        if (isPauseActive(snapshot, nowElapsed)) {
+            val remainingMs = snapshot.pauseEndElapsedMs - nowElapsed
+            val scheduled = alarmDriver.scheduleExactCheckAt(snapshot.pauseEndElapsedMs)
+            if (!scheduled) {
+                notifier.showShieldDownAlert("Exact alarm permission missing for pause auto-resume.")
+            }
+            if (ensureWatchdog) {
+                alarmDriver.ensureWatchdogScheduled()
+            }
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.PAUSED,
+                detail = "Paused — Private DNS will auto-restore when timer ends",
+                pauseRemainingMs = remainingMs
+            )
+        }
+
+        // 2. If a pause just expired, clear it and log auto-resume
+        val pauseJustExpired = snapshot.pauseEndElapsedMs > 0L || snapshot.pauseEndWallMs > 0L
+        if (pauseJustExpired) {
+            storage.clearPause()
+            notifier.cancelPauseNotification()
+            storage.appendLog(
+                GuardLogEntry(
+                    timestampMs = nowWall,
+                    type = LogEventType.RESUMED,
+                    message = "Pause timer ended — auto-restoring ${snapshot.lockedHostname}"
+                )
+            )
+        }
+
+        // 3. Verify WRITE_SECURE_SETTINGS permission
+        if (!dnsGateway.hasWriteSecureSettings()) {
+            storage.appendLog(
+                GuardLogEntry(
+                    timestampMs = nowWall,
+                    type = LogEventType.SHIELD_DOWN,
+                    message = "Shield down: WRITE_SECURE_SETTINGS permission revoked"
+                )
+            )
+            notifier.showShieldDownAlert(
+                "WRITE_SECURE_SETTINGS permission was revoked. Re-grant via ADB and tap Reactivate."
+            )
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.DOWN_PERMISSION_MISSING,
+                detail = "WRITE_SECURE_SETTINGS permission missing"
+            )
+        }
+
+        // 4. Enforce Private DNS
+        val beforeState = dnsGateway.readCurrentState()
+        val outcome = dnsGateway.enforceHostname(snapshot.lockedHostname)
+        when (outcome) {
+            EnforcementOutcome.RESTORED -> {
+                val isTamper = !pauseJustExpired &&
+                    source != TickSource.BOOT &&
+                    source != TickSource.PACKAGE_REPLACED
+                if (isTamper) {
+                    storage.incrementTamperBlocked()
+                    storage.appendLog(
+                        GuardLogEntry(
+                            timestampMs = nowWall,
+                            type = LogEventType.TAMPER_BLOCKED,
+                            message = "Tamper blocked (${beforeState.displayMode}) — restored ${snapshot.lockedHostname}"
+                        )
+                    )
+                    notifier.showTamperBlockedAlert(
+                        hostname = snapshot.lockedHostname,
+                        previousMode = beforeState.displayMode
+                    )
+                } else if (source == TickSource.WATCHDOG) {
+                    storage.appendLog(
+                        GuardLogEntry(
+                            timestampMs = nowWall,
+                            type = LogEventType.WATCHDOG_HEALED,
+                            message = "Watchdog restored ${snapshot.lockedHostname}"
+                        )
+                    )
+                }
+            }
+            EnforcementOutcome.ALREADY_COMPLIANT -> {
+                if (source == TickSource.WATCHDOG && isHeartbeatStale(snapshot, nowElapsed)) {
+                    storage.appendLog(
+                        GuardLogEntry(
+                            timestampMs = nowWall,
+                            type = LogEventType.WATCHDOG_HEALED,
+                            message = "Watchdog re-armed alarm loop after stale heartbeat"
+                        )
+                    )
+                }
+            }
+            EnforcementOutcome.PERMISSION_DENIED, EnforcementOutcome.WRITE_FAILED -> {
+                notifier.showShieldDownAlert("Could not write Private DNS setting. Tap to reactivate.")
+                return ShieldHealthReport(
+                    status = ShieldHealthStatus.DOWN_DNS_MISMATCH,
+                    detail = "Failed to enforce Private DNS ($outcome)"
+                )
+            }
+        }
+
+        // 5. Record heartbeat and schedule next exact check
+        storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = true)
+        val nextTriggerAt = nowElapsed + snapshot.intervalSeconds * 1000L
+        val alarmScheduled = alarmDriver.scheduleExactCheckAt(nextTriggerAt)
+        if (ensureWatchdog) {
+            alarmDriver.ensureWatchdogScheduled()
+        }
+
+        if (!alarmScheduled) {
+            storage.appendLog(
+                GuardLogEntry(
+                    timestampMs = nowWall,
+                    type = LogEventType.SHIELD_DOWN,
+                    message = "Shield down: Exact alarm scheduling unavailable"
+                )
+            )
+            notifier.showShieldDownAlert("Exact alarms are restricted. Tap to reactivate shield.")
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.DOWN_EXACT_ALARM_BLOCKED,
+                detail = "Exact alarm permission required"
+            )
+        }
+
+        notifier.cancelShieldDownAlert()
+        return ShieldHealthReport(
+            status = ShieldHealthStatus.PROTECTED,
+            detail = "Locked to ${snapshot.lockedHostname}"
+        )
+    }
+
+    fun evaluateHealth(): ShieldHealthReport {
+        val snapshot = storage.getSnapshot()
+        if (!snapshot.isPermanentlyLocked || snapshot.lockedHostname.isBlank()) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.NOT_CONFIGURED,
+                detail = "Complete setup to lock Private DNS"
+            )
+        }
+
+        val nowElapsed = clock.elapsedRealtimeMs()
+        if (isPauseActive(snapshot, nowElapsed)) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.PAUSED,
+                detail = "Temporary pause active",
+                pauseRemainingMs = snapshot.pauseEndElapsedMs - nowElapsed
+            )
+        }
+
+        if (!dnsGateway.hasWriteSecureSettings()) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.DOWN_PERMISSION_MISSING,
+                detail = "WRITE_SECURE_SETTINGS permission missing"
+            )
+        }
+
+        if (!alarmDriver.canScheduleExactAlarms()) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.DOWN_EXACT_ALARM_BLOCKED,
+                detail = "Exact alarm scheduling disabled"
+            )
+        }
+
+        val dnsState = dnsGateway.readCurrentState()
+        if (!dnsState.matchesLocked(snapshot.lockedHostname)) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.DOWN_DNS_MISMATCH,
+                detail = "Private DNS is currently ${dnsState.displayMode} instead of ${snapshot.lockedHostname}"
+            )
+        }
+
+        if (isHeartbeatStale(snapshot, nowElapsed)) {
+            return ShieldHealthReport(
+                status = ShieldHealthStatus.DOWN_HEARTBEAT_STALE,
+                detail = "Protection alarm loop appears interrupted"
+            )
+        }
+
+        return ShieldHealthReport(
+            status = ShieldHealthStatus.PROTECTED,
+            detail = "Locked to ${snapshot.lockedHostname}"
+        )
+    }
+
+    fun isPauseActive(snapshot: GuardConfigSnapshot, nowElapsedMs: Long): Boolean {
+        return snapshot.pauseEndElapsedMs > 0L && nowElapsedMs < snapshot.pauseEndElapsedMs
+    }
+
+    fun isHeartbeatStale(snapshot: GuardConfigSnapshot, nowElapsedMs: Long): Boolean {
+        if (snapshot.lastHeartbeatElapsedMs <= 0L) return true
+        if (snapshot.lastHeartbeatElapsedMs > nowElapsedMs) return true
+        return (nowElapsedMs - snapshot.lastHeartbeatElapsedMs) > STALE_HEARTBEAT_THRESHOLD_MS
+    }
+
+    companion object {
+        // Deep Doze throttles setExactAndAllowWhileIdle to ~9 mins; 12 mins flags a truly dropped chain
+        const val STALE_HEARTBEAT_THRESHOLD_MS = 12 * 60_000L
+    }
+}
