@@ -16,6 +16,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.personalguard.dns.shizuku.ShizukuHelper
+import com.personalguard.dns.system.OemHelper
 import com.personalguard.dns.ui.MainViewModel
 import com.personalguard.dns.ui.screens.DashboardScreen
 import com.personalguard.dns.ui.screens.SetupScreen
@@ -58,6 +59,7 @@ class MainActivity : ComponentActivity() {
                         state = state,
                         onDraftHostnameChange = viewModel::updateDraftHostname,
                         onDraftIntervalChange = viewModel::updateDraftInterval,
+                        onDraftUltraStrictChange = viewModel::setDraftUltraStrictAlarmClock,
                         onDraftPinEnabledChange = viewModel::setDraftPinEnabled,
                         onDraftPinChange = viewModel::updateDraftPin,
                         onDraftConfirmPinChange = viewModel::updateDraftConfirmPin,
@@ -67,6 +69,8 @@ class MainActivity : ComponentActivity() {
                         onRequestNotifications = ::requestNotifications,
                         onRequestBatteryUnrestricted = ::requestBatteryUnrestricted,
                         onRequestExactAlarms = ::requestExactAlarmSettings,
+                        onDisableHibernation = { OemHelper.openUnusedAppRestrictionsSettings(this) },
+                        onOpenOemSettings = { OemHelper.openOemBackgroundSettings(this) },
                         onConfirmLock = viewModel::lockShield
                     )
                 } else {
@@ -80,6 +84,8 @@ class MainActivity : ComponentActivity() {
                         onRequestNotifications = ::requestNotifications,
                         onRequestBatteryUnrestricted = ::requestBatteryUnrestricted,
                         onRequestExactAlarms = ::requestExactAlarmSettings,
+                        onDisableHibernation = { OemHelper.openUnusedAppRestrictionsSettings(this) },
+                        onOpenOemSettings = { OemHelper.openOemBackgroundSettings(this) },
                         onCheckUpdates = viewModel::checkForUpdates,
                         onDownloadUpdate = viewModel::downloadUpdate,
                         onInstallApk = ::installApkOrRequestPermission,

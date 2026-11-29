@@ -31,7 +31,8 @@ data class GuardConfigSnapshot(
     val unlockPinSaltHex: String = "",
     val unlockPinHashHex: String = "",
     val failedPinAttempts: Int = 0,
-    val pinLockoutUntilElapsedMs: Long = 0L
+    val pinLockoutUntilElapsedMs: Long = 0L,
+    val ultraStrictAlarmClock: Boolean = false
 ) {
     val hasUnlockPin: Boolean
         get() = unlockPinSaltHex.isNotBlank() && unlockPinHashHex.isNotBlank()
@@ -44,7 +45,8 @@ interface GuardStorage {
         intervalSeconds: Int,
         nowWallMs: Long,
         pinSaltHex: String = "",
-        pinHashHex: String = ""
+        pinHashHex: String = "",
+        ultraStrictAlarmClock: Boolean = false
     )
     fun unlockAndDisableShield()
     fun recordFailedPinAttempt(lockoutUntilElapsedMs: Long)

@@ -6,10 +6,17 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
+import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.personalguard.dns.MainActivity
+import com.personalguard.dns.dns.PrivateDnsController
 import com.personalguard.dns.receiver.DnsEnforcerReceiver
+import com.personalguard.dns.worker.DnsContentTriggerWorker
 import com.personalguard.dns.worker.ShieldWatchdogWorker
 import java.util.concurrent.TimeUnit
 
@@ -32,18 +39,34 @@ class ShieldScheduler(context: Context) : AlarmDriver {
         }
     }
 
-    override fun scheduleExactCheckAt(triggerAtElapsedMs: Long): Boolean {
+    override fun scheduleExactCheckAt(triggerAtElapsedMs: Long, useAlarmClock: Boolean): Boolean {
         val pendingIntent = buildEnforcerPendingIntent()
         return try {
             if (canScheduleExactAlarms()) {
-                alarmManager.setExactAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    triggerAtElapsedMs,
-                    pendingIntent
-                )
+                if (useAlarmClock) {
+                    val delayMs = (triggerAtElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(1_000L)
+                    val triggerWallMs = System.currentTimeMillis() + delayMs
+                    val showIntent = PendingIntent.getActivity(
+                        appContext,
+                        SHOW_INFO_REQUEST_CODE,
+                        Intent(appContext, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    alarmManager.setAlarmClock(
+                        AlarmManager.AlarmClockInfo(triggerWallMs, showIntent),
+                        pendingIntent
+                    )
+                } else {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        triggerAtElapsedMs,
+                        pendingIntent
+                    )
+                }
                 true
             } else {
-                // Best-effort inexact fallback while flagging exact-alarm down status
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
                     triggerAtElapsedMs,
@@ -71,9 +94,37 @@ class ShieldScheduler(context: Context) : AlarmDriver {
         }
     }
 
+    override fun ensureContentTriggerScheduled(replaceExisting: Boolean) {
+        runCatching {
+            val constraints = Constraints.Builder()
+                .addContentUriTrigger(
+                    Settings.Global.getUriFor(PrivateDnsController.SETTING_PRIVATE_DNS_MODE),
+                    false
+                )
+                .addContentUriTrigger(
+                    Settings.Global.getUriFor(PrivateDnsController.SETTING_PRIVATE_DNS_SPECIFIER),
+                    false
+                )
+                .setTriggerContentUpdateDelay(200, TimeUnit.MILLISECONDS)
+                .setTriggerContentMaxDelay(1_500, TimeUnit.MILLISECONDS)
+                .build()
+
+            val request = OneTimeWorkRequestBuilder<DnsContentTriggerWorker>()
+                .setConstraints(constraints)
+                .build()
+
+            WorkManager.getInstance(appContext).enqueueUniqueWork(
+                CONTENT_TRIGGER_WORK_NAME,
+                if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                request
+            )
+        }
+    }
+
     override fun cancelAllAlarmsAndWatchdog() {
         runCatching { alarmManager.cancel(buildEnforcerPendingIntent()) }
         runCatching { WorkManager.getInstance(appContext).cancelUniqueWork(WATCHDOG_WORK_NAME) }
+        runCatching { WorkManager.getInstance(appContext).cancelUniqueWork(CONTENT_TRIGGER_WORK_NAME) }
     }
 
     private fun buildEnforcerPendingIntent(): PendingIntent {
@@ -91,6 +142,8 @@ class ShieldScheduler(context: Context) : AlarmDriver {
     companion object {
         const val ACTION_ENFORCE_DNS = "com.personalguard.dns.ACTION_ENFORCE_DNS"
         private const val ENFORCER_REQUEST_CODE = 1001
+        private const val SHOW_INFO_REQUEST_CODE = 1002
         private const val WATCHDOG_WORK_NAME = "personalguard_shield_watchdog"
+        private const val CONTENT_TRIGGER_WORK_NAME = "personalguard_dns_content_trigger"
     }
 }

@@ -91,6 +91,7 @@ import com.personalguard.dns.engine.PinUnlockResult
 import com.personalguard.dns.engine.ShieldHealthStatus
 import com.personalguard.dns.security.PinHasher
 import com.personalguard.dns.shizuku.ShizukuStatus
+import com.personalguard.dns.system.HibernationStatus
 import com.personalguard.dns.ui.MainUiState
 import com.personalguard.dns.ui.UpdateUiState
 import com.personalguard.dns.ui.theme.GuardColors
@@ -113,6 +114,8 @@ fun DashboardScreen(
     onRequestNotifications: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onRequestExactAlarms: () -> Unit,
+    onDisableHibernation: () -> Unit,
+    onOpenOemSettings: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadUpdate: (ReleaseInfo) -> Unit,
     onInstallApk: (File) -> Unit,
@@ -340,7 +343,11 @@ fun DashboardScreen(
                         color = GuardColors.SurfaceElevated
                     ) {
                         Text(
-                            text = "Every ${state.intervalSeconds}s",
+                            text = if (state.ultraStrictAlarmClock) {
+                                "Every ${state.intervalSeconds}s • AlarmClock"
+                            } else {
+                                "Every ${state.intervalSeconds}s"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = GuardColors.AccentCyan,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -402,6 +409,33 @@ fun DashboardScreen(
                         modifier = Modifier.weight(1f),
                         onClick = if (!state.canPostNotifications) onRequestNotifications else null
                     )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HealthPill(
+                        label = "No Hibernate",
+                        ok = state.hibernationStatus == HibernationStatus.DISABLED_OR_EXEMPT,
+                        modifier = Modifier.weight(1f),
+                        onClick = if (state.hibernationStatus != HibernationStatus.DISABLED_OR_EXEMPT) {
+                            onDisableHibernation
+                        } else null
+                    )
+                    OutlinedButton(
+                        onClick = onOpenOemSettings,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        border = BorderStroke(1.dp, GuardColors.BorderSubtle)
+                    ) {
+                        Text(
+                            text = state.oemGuidance.buttonLabel,
+                            fontSize = 11.sp,
+                            color = GuardColors.AccentCyan,
+                            maxLines = 1
+                        )
+                    }
                 }
 
                 if (state.hasUnlockPin) {

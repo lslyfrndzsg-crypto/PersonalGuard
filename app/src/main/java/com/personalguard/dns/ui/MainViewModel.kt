@@ -26,6 +26,9 @@ import com.personalguard.dns.notification.NotificationHelper
 import com.personalguard.dns.security.PinHasher
 import com.personalguard.dns.shizuku.ShizukuHelper
 import com.personalguard.dns.shizuku.ShizukuStatus
+import com.personalguard.dns.system.HibernationStatus
+import com.personalguard.dns.system.OemGuidance
+import com.personalguard.dns.system.OemHelper
 import com.personalguard.dns.update.ReleaseInfo
 import com.personalguard.dns.update.UpdateCheckResult
 import com.personalguard.dns.update.UpdateManager
@@ -59,6 +62,7 @@ sealed class UpdateUiState {
 data class MainUiState(
     val isPermanentlyLocked: Boolean = false,
     val hasUnlockPin: Boolean = false,
+    val ultraStrictAlarmClock: Boolean = false,
     val lockedHostname: String = "",
     val intervalSeconds: Int = GuardPreferences.DEFAULT_INTERVAL_SECONDS,
     val health: ShieldHealthReport = ShieldHealthReport(ShieldHealthStatus.NOT_CONFIGURED, ""),
@@ -69,6 +73,8 @@ data class MainUiState(
     val canScheduleExactAlarms: Boolean = true,
     val isIgnoringBatteryOptimizations: Boolean = false,
     val canPostNotifications: Boolean = false,
+    val hibernationStatus: HibernationStatus = HibernationStatus.UNKNOWN,
+    val oemGuidance: OemGuidance = OemHelper.getOemGuidance(),
     val tamperBlockedCount: Int = 0,
     val totalChecksCount: Long = 0L,
     val lastHeartbeatAgoSeconds: Long? = null,
@@ -76,6 +82,7 @@ data class MainUiState(
     // Setup form fields
     val draftHostname: String = DnsValidator.PRESETS.first().hostname,
     val draftIntervalSeconds: Int = GuardPreferences.DEFAULT_INTERVAL_SECONDS,
+    val draftUltraStrictAlarmClock: Boolean = OemHelper.getOemGuidance().isAggressiveOem,
     val draftPinEnabled: Boolean = false,
     val draftPin: String = "",
     val draftConfirmPin: String = "",
@@ -163,6 +170,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             current.copy(
                 isPermanentlyLocked = snapshot.isPermanentlyLocked,
                 hasUnlockPin = snapshot.hasUnlockPin,
+                ultraStrictAlarmClock = snapshot.ultraStrictAlarmClock,
                 lockedHostname = snapshot.lockedHostname,
                 intervalSeconds = snapshot.intervalSeconds,
                 health = health,
@@ -177,6 +185,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastHeartbeatAgoSeconds = agoSec,
                 logs = prefs.getLogs()
             )
+        }
+        viewModelScope.launch {
+            val hib = OemHelper.checkHibernationStatus(appContext)
+            _uiState.update { it.copy(hibernationStatus = hib) }
         }
     }
 
@@ -199,6 +211,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
+    }
+
+    fun setDraftUltraStrictAlarmClock(enabled: Boolean) {
+        _uiState.update { it.copy(draftUltraStrictAlarmClock = enabled) }
     }
 
     fun setDraftPinEnabled(enabled: Boolean) {
@@ -253,7 +269,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val result = engine.activateAndLock(
             hostname = state.draftHostname,
             intervalSeconds = state.draftIntervalSeconds,
-            numericUnlockPin = pinToUse
+            numericUnlockPin = pinToUse,
+            ultraStrictAlarmClock = state.draftUltraStrictAlarmClock
         )
         result.fold(
             onSuccess = {

@@ -194,6 +194,29 @@ class ShieldEngineTest {
         assertFalse(storage.getSnapshot().hasUnlockPin)
         assertEquals(PinUnlockResult.NotConfigured, engine.disableShieldWithPin("1234"))
     }
+
+    @Test
+    fun ultraStrictAlarmClockModePropagatesToSchedulerAndContentTriggerRearms() {
+        val result = engine.activateAndLock(
+            hostname = "family.adguard-dns.com",
+            intervalSeconds = 20,
+            ultraStrictAlarmClock = true
+        )
+        assertTrue(result.isSuccess)
+        assertTrue(alarm.lastUsedAlarmClock)
+        assertTrue(alarm.contentTriggerScheduled)
+
+        // Simulate instant ContentUriTrigger firing after tampering
+        dns.current = PrivateDnsState(PrivateDnsState.MODE_OFF, "")
+        clock.advance(5_000L)
+        alarm.contentTriggerReplaced = false
+
+        val report = engine.runCheckTick(TickSource.CONTENT_TRIGGER, ensureWatchdog = true)
+        assertEquals(ShieldHealthStatus.PROTECTED, report.status)
+        assertEquals("family.adguard-dns.com", dns.current.specifier)
+        assertTrue(alarm.lastUsedAlarmClock)
+        assertTrue(alarm.contentTriggerReplaced)
+    }
 }
 
 private class FakeShieldClock(var elapsedMs: Long, var wallMs: Long) : ShieldClock {
@@ -227,7 +250,8 @@ private class FakeGuardStorage : GuardStorage {
         intervalSeconds: Int,
         nowWallMs: Long,
         pinSaltHex: String,
-        pinHashHex: String
+        pinHashHex: String,
+        ultraStrictAlarmClock: Boolean
     ) {
         snapshot = snapshot.copy(
             lockedHostname = hostname,
@@ -239,7 +263,8 @@ private class FakeGuardStorage : GuardStorage {
             unlockPinSaltHex = pinSaltHex,
             unlockPinHashHex = pinHashHex,
             failedPinAttempts = 0,
-            pinLockoutUntilElapsedMs = 0L
+            pinLockoutUntilElapsedMs = 0L,
+            ultraStrictAlarmClock = ultraStrictAlarmClock
         )
     }
 
@@ -321,18 +346,29 @@ private class FakePrivateDnsGateway : PrivateDnsGateway {
 private class FakeAlarmDriver : AlarmDriver {
     var allowExact: Boolean = true
     var lastScheduledElapsedMs: Long = 0L
+    var lastUsedAlarmClock: Boolean = false
     var watchdogScheduled: Boolean = false
+    var contentTriggerScheduled: Boolean = false
+    var contentTriggerReplaced: Boolean = false
     var cancelledAll: Boolean = false
 
     override fun canScheduleExactAlarms(): Boolean = allowExact
 
-    override fun scheduleExactCheckAt(triggerAtElapsedMs: Long): Boolean {
+    override fun scheduleExactCheckAt(triggerAtElapsedMs: Long, useAlarmClock: Boolean): Boolean {
         lastScheduledElapsedMs = triggerAtElapsedMs
+        lastUsedAlarmClock = useAlarmClock
         return allowExact
     }
 
     override fun ensureWatchdogScheduled() {
         watchdogScheduled = true
+    }
+
+    override fun ensureContentTriggerScheduled(replaceExisting: Boolean) {
+        contentTriggerScheduled = true
+        if (replaceExisting) {
+            contentTriggerReplaced = true
+        }
     }
 
     override fun cancelAllAlarmsAndWatchdog() {

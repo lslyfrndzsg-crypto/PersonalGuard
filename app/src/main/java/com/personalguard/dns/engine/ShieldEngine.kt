@@ -17,8 +17,9 @@ interface ShieldClock {
 
 interface AlarmDriver {
     fun canScheduleExactAlarms(): Boolean
-    fun scheduleExactCheckAt(triggerAtElapsedMs: Long): Boolean
+    fun scheduleExactCheckAt(triggerAtElapsedMs: Long, useAlarmClock: Boolean = false): Boolean
     fun ensureWatchdogScheduled()
+    fun ensureContentTriggerScheduled(replaceExisting: Boolean = false)
     fun cancelAllAlarmsAndWatchdog()
 }
 
@@ -35,6 +36,7 @@ enum class TickSource {
     BOOT,
     PACKAGE_REPLACED,
     WATCHDOG,
+    CONTENT_TRIGGER,
     MANUAL_REACTIVATE,
     RESUME_ACTION
 }
@@ -79,7 +81,8 @@ class ShieldEngine(
     fun activateAndLock(
         hostname: String,
         intervalSeconds: Int,
-        numericUnlockPin: String? = null
+        numericUnlockPin: String? = null,
+        ultraStrictAlarmClock: Boolean = false
     ): Result<Unit> {
         val normalized = DnsValidator.normalize(hostname)
         if (!DnsValidator.isValidHostname(normalized)) {
@@ -118,28 +121,34 @@ class ShieldEngine(
             intervalSeconds = clampedInterval,
             nowWallMs = nowWall,
             pinSaltHex = hashedPin?.saltHex ?: "",
-            pinHashHex = hashedPin?.hashHex ?: ""
+            pinHashHex = hashedPin?.hashHex ?: "",
+            ultraStrictAlarmClock = ultraStrictAlarmClock
         )
         storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = true)
+        val modeTag = buildString {
+            append("${clampedInterval}s")
+            if (ultraStrictAlarmClock) append(", AlarmClock mode")
+            if (hashedPin != null) append(", PIN unlock")
+        }
         storage.appendLog(
             GuardLogEntry(
                 timestampMs = nowWall,
                 type = LogEventType.LOCKED,
-                message = if (hashedPin != null) {
-                    "Shield locked to $normalized (${clampedInterval}s interval, PIN unlock enabled)"
-                } else {
-                    "Shield permanently locked to $normalized (${clampedInterval}s interval)"
-                }
+                message = "Shield locked to $normalized ($modeTag)"
             )
         )
         notifier.cancelShieldDownAlert()
         notifier.cancelPauseNotification()
 
-        val scheduled = alarmDriver.scheduleExactCheckAt(nowElapsed + clampedInterval * 1000L)
+        val scheduled = alarmDriver.scheduleExactCheckAt(
+            triggerAtElapsedMs = nowElapsed + clampedInterval * 1000L,
+            useAlarmClock = ultraStrictAlarmClock
+        )
         if (!scheduled) {
             notifier.showShieldDownAlert("Exact alarm scheduling is blocked. Tap to reactivate.")
         }
         alarmDriver.ensureWatchdogScheduled()
+        alarmDriver.ensureContentTriggerScheduled(replaceExisting = true)
         return Result.success(Unit)
     }
 
@@ -218,7 +227,7 @@ class ShieldEngine(
         )
         notifier.cancelShieldDownAlert()
         notifier.showPauseNotification(endWall)
-        alarmDriver.scheduleExactCheckAt(endElapsed)
+        alarmDriver.scheduleExactCheckAt(endElapsed, useAlarmClock = snapshot.ultraStrictAlarmClock)
         alarmDriver.ensureWatchdogScheduled()
         return Result.success(endWall)
     }
@@ -261,9 +270,13 @@ class ShieldEngine(
                 val newEndElapsed = nowElapsed + remainingWallMs
                 storage.setPauseUntil(newEndElapsed, snapshot.pauseEndWallMs)
                 notifier.showPauseNotification(snapshot.pauseEndWallMs)
-                alarmDriver.scheduleExactCheckAt(newEndElapsed)
+                alarmDriver.scheduleExactCheckAt(
+                    newEndElapsed,
+                    useAlarmClock = snapshot.ultraStrictAlarmClock
+                )
                 if (canScheduleWorkManager) {
                     alarmDriver.ensureWatchdogScheduled()
+                    alarmDriver.ensureContentTriggerScheduled(replaceExisting = false)
                 }
                 return evaluateHealth()
             } else {
@@ -304,12 +317,16 @@ class ShieldEngine(
 
         if (isPauseActive(snapshot, nowElapsed)) {
             val remainingMs = snapshot.pauseEndElapsedMs - nowElapsed
-            val scheduled = alarmDriver.scheduleExactCheckAt(snapshot.pauseEndElapsedMs)
+            val scheduled = alarmDriver.scheduleExactCheckAt(
+                snapshot.pauseEndElapsedMs,
+                useAlarmClock = snapshot.ultraStrictAlarmClock
+            )
             if (!scheduled) {
                 notifier.showShieldDownAlert("Exact alarm permission missing for pause auto-resume.")
             }
             if (ensureWatchdog) {
                 alarmDriver.ensureWatchdogScheduled()
+                alarmDriver.ensureContentTriggerScheduled(replaceExisting = false)
             }
             return ShieldHealthReport(
                 status = ShieldHealthStatus.PAUSED,
@@ -400,9 +417,15 @@ class ShieldEngine(
 
         storage.recordHeartbeat(nowElapsed, nowWall, incrementCheckCount = true)
         val nextTriggerAt = nowElapsed + snapshot.intervalSeconds * 1000L
-        val alarmScheduled = alarmDriver.scheduleExactCheckAt(nextTriggerAt)
+        val alarmScheduled = alarmDriver.scheduleExactCheckAt(
+            triggerAtElapsedMs = nextTriggerAt,
+            useAlarmClock = snapshot.ultraStrictAlarmClock
+        )
         if (ensureWatchdog) {
             alarmDriver.ensureWatchdogScheduled()
+            alarmDriver.ensureContentTriggerScheduled(
+                replaceExisting = source == TickSource.CONTENT_TRIGGER
+            )
         }
 
         if (!alarmScheduled) {

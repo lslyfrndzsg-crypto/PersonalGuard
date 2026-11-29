@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -33,8 +34,10 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Password
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Snooze
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Warning
@@ -81,6 +84,7 @@ import com.personalguard.dns.dns.DnsValidator
 import com.personalguard.dns.dns.PrivateDnsController
 import com.personalguard.dns.security.PinHasher
 import com.personalguard.dns.shizuku.ShizukuStatus
+import com.personalguard.dns.system.HibernationStatus
 import com.personalguard.dns.ui.DotTestUiState
 import com.personalguard.dns.ui.MainUiState
 import com.personalguard.dns.ui.theme.GuardColors
@@ -91,6 +95,7 @@ fun SetupScreen(
     state: MainUiState,
     onDraftHostnameChange: (String) -> Unit,
     onDraftIntervalChange: (Int) -> Unit,
+    onDraftUltraStrictChange: (Boolean) -> Unit,
     onDraftPinEnabledChange: (Boolean) -> Unit,
     onDraftPinChange: (String) -> Unit,
     onDraftConfirmPinChange: (String) -> Unit,
@@ -100,6 +105,8 @@ fun SetupScreen(
     onRequestNotifications: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
     onRequestExactAlarms: () -> Unit,
+    onDisableHibernation: () -> Unit,
+    onOpenOemSettings: () -> Unit,
     onConfirmLock: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
@@ -388,6 +395,61 @@ fun SetupScreen(
                 actionLabel = "Enable",
                 onAction = onRequestExactAlarms
             )
+            Spacer(Modifier.height(10.dp))
+            ReadinessRow(
+                icon = Icons.Rounded.Snooze,
+                title = "Disable Unused App Hibernation",
+                subtitle = "Prevents Android from hibernating PersonalGuard after 90 days idle",
+                granted = state.hibernationStatus == HibernationStatus.DISABLED_OR_EXEMPT,
+                actionLabel = "Disable",
+                onAction = onDisableHibernation
+            )
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = GuardColors.PauseAmber.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, GuardColors.PauseAmber.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhoneAndroid,
+                            contentDescription = null,
+                            tint = GuardColors.PauseAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${state.oemGuidance.brandLabel} Anti-Kill Setup",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GuardColors.PauseAmber
+                        )
+                    }
+                    Text(
+                        text = state.oemGuidance.instructions,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GuardColors.TextSecondary
+                    )
+                    OutlinedButton(
+                        onClick = onOpenOemSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, GuardColors.PauseAmber.copy(alpha = 0.65f))
+                    ) {
+                        Text(
+                            text = state.oemGuidance.buttonLabel,
+                            color = GuardColors.PauseAmber,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
         }
 
         // STEP 3: Choose Popular DNS Provider & Configure Lock
@@ -690,6 +752,65 @@ fun SetupScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = GuardColors.TextMuted
             )
+
+            // Ultra-Strict AlarmClock Mode Toggle (Anti-Doze / MagicOS Hardening)
+            Spacer(Modifier.height(14.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = GuardColors.SurfaceElevated.copy(alpha = 0.7f),
+                border = BorderStroke(
+                    1.dp,
+                    if (state.draftUltraStrictAlarmClock) GuardColors.ShieldEmerald.copy(alpha = 0.5f) else GuardColors.BorderSubtle
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Alarm,
+                            contentDescription = null,
+                            tint = if (state.draftUltraStrictAlarmClock) GuardColors.ShieldEmerald else GuardColors.TextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Ultra-Strict AlarmClock Mode",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GuardColors.TextPrimary
+                            )
+                            Text(
+                                text = if (state.oemGuidance.isAggressiveOem) {
+                                    "Recommended for ${state.oemGuidance.brandLabel}: prevents Doze & OEM throttling (shows small alarm icon in status bar)."
+                                } else {
+                                    "Bypasses Doze throttling completely using setAlarmClock() (shows small alarm icon in status bar)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = GuardColors.TextSecondary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = state.draftUltraStrictAlarmClock,
+                        onCheckedChange = onDraftUltraStrictChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF031A12),
+                            checkedTrackColor = GuardColors.ShieldEmerald
+                        )
+                    )
+                }
+            }
 
             // Optional Numeric Password Unlock Section
             Spacer(Modifier.height(16.dp))

@@ -8,8 +8,18 @@
 - **No Persistent Background Service**: Uses `AlarmManager` (`setExactAndAllowWhileIdle` on monotonic `ELAPSED_REALTIME_WAKEUP`) to wake a lightweight `BroadcastReceiver` every **10–60 seconds**. Continues working even if swiped away from Recents or killed by Android.
 - **Permanent Lock or Numeric Password (PIN) Unlock**: Once verified (live Port 853 TLS check) and confirmed by typing `LOCK`, the hostname, interval, and shield switch are locked. Optionally set a **4–12 digit numeric password** (stored as a salted PBKDF2-HMAC-SHA256 hash with 60s lockout after 5 wrong attempts) if you want the ability to disable/reconfigure the shield.
 - **Temporary Pause (1–10 mins)**: Need to access a captive portal or incompatible app? Tap **Pause** for 1–10 minutes — PersonalGuard switches Private DNS to **Off** and automatically restores your locked hostname at `00:00` (or when you tap **Resume Shield Now**).
-- **24x7 Self-Healing Watchdog & Alerts**: Survives reboots (including Direct Boot) and app updates, backed by a 15-minute `WorkManager` watchdog that auto-heals dropped alarms and sends a high-priority notification with a one-tap **Reactivate Shield** button if protection is ever down.
+- **24x7 Self-Healing Watchdog, Instant Content Trigger & MagicOS/OEM Hardening**: Survives reboots (including Direct Boot) and app updates, backed by a 15-minute `WorkManager` watchdog, an OS-managed `ContentUriTrigger` watcher on `private_dns_mode`/`private_dns_specifier`, an **Unused App Hibernation** detector, an optional **Ultra-Strict `AlarmClock` Mode** (recommended for Honor MagicOS / Huawei / Xiaomi / Samsung), and direct OEM App Launch shortcuts.
 - **GitHub Actions CI/CD & One-Tap Incremental Updates**: Signed releases published to GitHub Releases install cleanly **in-place** from inside the app without losing your ADB/Shizuku permission or locked DNS configuration.
+
+---
+
+## Honor (MagicOS) Recommended Device Checklist
+
+On Honor devices (e.g. Honor 90), MagicOS aggressively stops background apps unless configured once:
+1. Tap **Open Honor App Launch** inside PersonalGuard (or **Settings → Battery → App launch**) → turn **OFF** *Manage automatically* for PersonalGuard → enable **Auto-launch**, **Secondary launch**, and **Run in background**.
+2. Tap **Allow** for **Unrestricted Battery Mode** and **Disable** for **Unused App Hibernation** inside PersonalGuard Setup.
+3. Keep **Ultra-Strict AlarmClock Mode** enabled in Setup to prevent MagicOS PowerGenie from throttling alarms.
+4. *(Optional)* Lock PersonalGuard in Recents by swiping down slightly on its preview card until the padlock appears.
 
 ---
 

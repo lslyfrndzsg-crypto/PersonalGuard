@@ -28,7 +28,8 @@ class GuardPreferences(context: Context) : GuardStorage {
             unlockPinSaltHex = prefs.getString(KEY_UNLOCK_PIN_SALT, "") ?: "",
             unlockPinHashHex = prefs.getString(KEY_UNLOCK_PIN_HASH, "") ?: "",
             failedPinAttempts = prefs.getInt(KEY_FAILED_PIN_ATTEMPTS, 0),
-            pinLockoutUntilElapsedMs = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L)
+            pinLockoutUntilElapsedMs = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L),
+            ultraStrictAlarmClock = prefs.getBoolean(KEY_ULTRA_STRICT_ALARM_CLOCK, false)
         )
     }
 
@@ -37,7 +38,8 @@ class GuardPreferences(context: Context) : GuardStorage {
         intervalSeconds: Int,
         nowWallMs: Long,
         pinSaltHex: String,
-        pinHashHex: String
+        pinHashHex: String,
+        ultraStrictAlarmClock: Boolean
     ) {
         val clampedInterval = intervalSeconds.coerceIn(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
         prefs.edit()
@@ -51,6 +53,7 @@ class GuardPreferences(context: Context) : GuardStorage {
             .putString(KEY_UNLOCK_PIN_HASH, pinHashHex)
             .putInt(KEY_FAILED_PIN_ATTEMPTS, 0)
             .putLong(KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS, 0L)
+            .putBoolean(KEY_ULTRA_STRICT_ALARM_CLOCK, ultraStrictAlarmClock)
             .commit()
     }
 
@@ -177,6 +180,7 @@ class GuardPreferences(context: Context) : GuardStorage {
         private const val KEY_UNLOCK_PIN_HASH = "unlock_pin_hash_hex"
         private const val KEY_FAILED_PIN_ATTEMPTS = "failed_pin_attempts"
         private const val KEY_PIN_LOCKOUT_UNTIL_ELAPSED_MS = "pin_lockout_until_elapsed_ms"
+        private const val KEY_ULTRA_STRICT_ALARM_CLOCK = "ultra_strict_alarm_clock"
         private const val KEY_ACTIVITY_LOG = "activity_log_json"
     }
 }
